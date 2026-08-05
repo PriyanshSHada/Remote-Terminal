@@ -1,6 +1,6 @@
-# Remote Terminal Render Backend
+# Remote Terminal Northflank Backend
 
-A Render-ready self-hosted relay server compatible with the current **Remote Terminal Android app** and desktop/agent flow. Use this instead of `terminal.billten.com` so your PC and phone traffic stays on your own server.
+A Northflank-ready self-hosted relay server compatible with the current **Remote Terminal Android app** and desktop/agent flow. Use this instead of `terminal.billten.com` so your PC and phone traffic stays on your own server.
 
 ## What this server does
 
@@ -32,7 +32,7 @@ Set environment variables:
 |----------|----------|---------|-------------|
 | `PORT` | No | 443 (HTTPS) / 80 (HTTP) | HTTP server port |
 | `HOST` | No | 0.0.0.0 | Bind address |
-| `HTTPS` | No on Render | false | Enable HTTPS for local/self-managed TLS only |
+| `HTTPS` | No on Northflank | false | Enable HTTPS for local/self-managed TLS only |
 | `SSL_KEY_FILE` | If HTTPS | - | Path to SSL private key |
 | `SSL_CERT_FILE` | If HTTPS | - | Path to SSL certificate |
 | `PUBLIC_SERVER_URL` | Recommended | auto-detected | Canonical URL returned to app and agent |
@@ -46,13 +46,13 @@ Set environment variables:
 
 ## Running
 
-### On Render
+### On Northflank
 
-1. Create a new Render Web Service from this repo.
-2. Set the build command to `npm install`.
-3. Set the start command to `npm start`.
-4. Set `PUBLIC_SERVER_URL` to your public Render URL, for example `https://your-service.onrender.com`.
-5. Leave `HTTPS=false` on Render because Render terminates TLS for you.
+1. Create a new Northflank service from this repository.
+2. Use the Dockerfile build option.
+3. Set the container start command to `npm start` if Northflank asks for one.
+4. Set `PUBLIC_SERVER_URL` to your public Northflank URL, for example `https://your-service.northflank.app`.
+5. Leave `HTTPS=false` because Northflank terminates TLS for you.
 
 ### With HTTPS on your own server
 
@@ -76,7 +76,7 @@ PORT=5085 node server.js
 
 1. Open Remote Terminal desktop app
 2. Go to Settings → Switch connection mode → **Cloud**
-3. Set backend URL to your server: `https://your-service.onrender.com`
+3. Set backend URL to your server: `https://your-service.northflank.app`
 4. If you set `AGENT_SECRET`, configure it in the agent environment:
    ```bash
    REMOTE_TERMINAL_AGENT_SECRET=your-strong-secret remote-terminal
@@ -86,7 +86,7 @@ PORT=5085 node server.js
 ## Mobile app setup
 
 1. Open Remote Terminal mobile app
-2. Set Server URL to `https://your-service.onrender.com`
+2. Set Server URL to `https://your-service.northflank.app`
 3. Scan the QR code from the desktop agent
 4. If you set `JOIN_PASSWORD`, enter it when prompted
 

@@ -1,5 +1,5 @@
 {
-  "name": "remote-terminal-render-backend",
+  "name": "remote-terminal-northflank-backend",
   "version": "1.0.0",
   "description": "Render-ready self-hosted relay server for Remote Terminal",
   "main": "server.js",

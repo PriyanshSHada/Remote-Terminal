@@ -1,0 +1,113 @@
+# Remote Terminal Render Backend
+
+A Render-ready self-hosted relay server compatible with the current **Remote Terminal Android app** and desktop/agent flow. Use this instead of `terminal.billten.com` so your PC and phone traffic stays on your own server.
+
+## What this server does
+
+- Replaces the cloud backend `https://terminal.billten.com`
+- Desktop agent connects here over HTTPS
+- Mobile app connects here over HTTPS
+- Server relays terminal, clipboard, file, and program-control messages between them
+- Supports the Android app routes such as `/api/pairing/:pairingCode/scan` and `/api/session/:sessionId/scan`
+- No third-party cloud involved
+
+## Requirements
+
+- Node.js 18+
+- A public server/VPS with a domain or static IP
+- SSL certificate (Let's Encrypt recommended) — the desktop agent **requires HTTPS**
+
+## Installation
+
+```bash
+cd render-backend
+npm install
+```
+
+## Configuration
+
+Set environment variables:
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `PORT` | No | 443 (HTTPS) / 80 (HTTP) | HTTP server port |
+| `HOST` | No | 0.0.0.0 | Bind address |
+| `HTTPS` | No on Render | false | Enable HTTPS for local/self-managed TLS only |
+| `SSL_KEY_FILE` | If HTTPS | - | Path to SSL private key |
+| `SSL_CERT_FILE` | If HTTPS | - | Path to SSL certificate |
+| `PUBLIC_SERVER_URL` | Recommended | auto-detected | Canonical URL returned to app and agent |
+| `AGENT_SECRET` | No | - | Secret required for desktop agent bootstrap |
+| `JOIN_PASSWORD` | No | - | Password required for phone pairing |
+| `ALLOWED_ORIGINS` | No | `*` | Comma-separated CORS allowlist |
+| `CORS_ORIGIN` | Legacy | `*` | Backward-compatible CORS setting |
+| `SESSION_TOKEN_LIFETIME_MINUTES` | No | `1440` | Lifetime for mobile session tokens |
+| `AGENT_TOKEN_LIFETIME_MINUTES` | No | `1440` | Lifetime for agent auth tokens |
+| `TRUST_PROXY` | No | true | Trust X-Forwarded-* headers |
+
+## Running
+
+### On Render
+
+1. Create a new Render Web Service from this repo.
+2. Set the build command to `npm install`.
+3. Set the start command to `npm start`.
+4. Set `PUBLIC_SERVER_URL` to your public Render URL, for example `https://your-service.onrender.com`.
+5. Leave `HTTPS=false` on Render because Render terminates TLS for you.
+
+### With HTTPS on your own server
+
+```bash
+export HTTPS=true
+export SSL_KEY_FILE=/path/to/privkey.pem
+export SSL_CERT_FILE=/path/to/fullchain.pem
+export PUBLIC_SERVER_URL=https://your-domain.com
+export AGENT_SECRET=your-strong-secret
+export JOIN_PASSWORD=your-join-password
+node server.js
+```
+
+### HTTP (only for local testing)
+
+```bash
+PORT=5085 node server.js
+```
+
+## Desktop agent setup
+
+1. Open Remote Terminal desktop app
+2. Go to Settings → Switch connection mode → **Cloud**
+3. Set backend URL to your server: `https://your-service.onrender.com`
+4. If you set `AGENT_SECRET`, configure it in the agent environment:
+   ```bash
+   REMOTE_TERMINAL_AGENT_SECRET=your-strong-secret remote-terminal
+   ```
+5. Restart the agent. It will bootstrap and show a QR code.
+
+## Mobile app setup
+
+1. Open Remote Terminal mobile app
+2. Set Server URL to `https://your-service.onrender.com`
+3. Scan the QR code from the desktop agent
+4. If you set `JOIN_PASSWORD`, enter it when prompted
+
+## Security notes
+
+- Always use HTTPS in production
+- Set `AGENT_SECRET` so random agents cannot bootstrap
+- Set `JOIN_PASSWORD` so only authorized phones can pair
+- Keep your SSL certificates up to date
+- Firewall the server so only necessary ports are open
+
+## Limitations
+
+This is a community-compatible relay implementation. It covers:
+- Agent bootstrap and token refresh
+- Session creation and QR pairing
+- Mobile scan endpoints expected by the Android app
+- SignalR MessagePack hub negotiation
+- Terminal command/input/resize forwarding
+- Clipboard forwarding
+- File operation forwarding
+- System usage and program list reports
+
+If you want, I can also add a tiny reverse-proxy config example for Nginx or Caddy next.

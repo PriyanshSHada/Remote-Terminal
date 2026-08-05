@@ -1,0 +1,22 @@
+{
+  "name": "remote-terminal-render-backend",
+  "version": "1.0.0",
+  "description": "Render-ready self-hosted relay server for Remote Terminal",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "dependencies": {
+    "@microsoft/signalr": "^10.0.11",
+    "@microsoft/signalr-protocol-msgpack": "^10.0.11",
+    "@msgpack/msgpack": "^3.0.0-beta2",
+    "cors": "^2.8.5",
+    "express": "^4.19.2",
+    "uuid": "^9.0.1",
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

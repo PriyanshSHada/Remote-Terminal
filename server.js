@@ -873,12 +873,15 @@ function handleMobileScan(req, res, session) {
   const { deviceName, platform, joinPassword, qrPairingToken } = req.body || {};
   
   // QR pairing with valid qrPairingToken bypasses password check
-  if (qrPairingToken) {
-    if (!session.qrPairingToken || qrPairingToken !== session.qrPairingToken) {
-      return res.status(400).json({ error: "Invalid pairing token" });
-    }
-    // Valid qrPairingToken provided, skip password verification
-  } else {
+  if (qrPairingToken && session.qrPairingToken && qrPairingToken !== session.qrPairingToken) {
+    return res.status(400).json({ error: "Invalid pairing token" });
+  }
+  
+  // If no qrPairingToken is provided, check if password is required
+  // If no password is set, allow connection without authentication
+  if (!qrPairingToken && session.qrPairingToken && !session.joinPasswordHash && !JOIN_PASSWORD) {
+    // Allow connection without authentication when no password is set
+  } else if (!qrPairingToken) {
     // Manual pairing without qrPairingToken still requires password
     if (!verifyPassword(session, joinPassword)) {
       return res.status(403).json({ error: "Invalid join password" });

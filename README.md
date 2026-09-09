@@ -1,10 +1,10 @@
 # Remote Terminal Northflank Backend
 
-A Northflank-ready self-hosted relay server compatible with the current **Remote Terminal Android app** and desktop/agent flow. Use this instead of `terminal.billten.com` so your PC and phone traffic stays on your own server.
+A Northflank-ready self-hosted relay server compatible with the current **Remote Terminal Android app** and desktop/agent flow. Use this instead of `p01--render-backend--xqlzxs8pdyk7.code.run` so your PC and phone traffic stays on your own server.
 
 ## What this server does
 
-- Replaces the cloud backend `https://terminal.billten.com`
+- Replaces the cloud backend `https://p01--render-backend--xqlzxs8pdyk7.code.run`
 - Desktop agent connects here over HTTPS
 - Mobile app connects here over HTTPS
 - Server relays terminal, clipboard, file, and program-control messages between them
@@ -72,9 +72,9 @@ node server.js
 PORT=5085 node server.js
 ```
 
-## Desktop agent setup
+## Desktop/Linux agent setup
 
-1. Open Remote Terminal desktop app
+1. Open Remote Terminal desktop app on Windows, macOS, or Linux.
 2. Go to Settings → Switch connection mode → **Cloud**
 3. Set backend URL to your server: `https://your-service.northflank.app`
 4. If you set `AGENT_SECRET`, configure it in the agent environment:

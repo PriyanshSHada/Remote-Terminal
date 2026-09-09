@@ -25,6 +25,34 @@ const { WebSocketServer } = require("ws");
 const { v4: uuidv4 } = require("uuid");
 const { MessagePackHubProtocol } = require("@microsoft/signalr-protocol-msgpack");
 
+// Diagnostic process handlers to surface crashes in container logs
+process.on("uncaughtException", (err) => {
+  try {
+    console.error("uncaughtException:", err && (err.stack || err));
+  } catch (e) {
+    console.error("uncaughtException (unable to stringify):", e);
+  }
+  // do not exit immediately; allow platform to collect logs
+});
+
+process.on("unhandledRejection", (reason) => {
+  try {
+    console.error("unhandledRejection:", reason && (reason.stack || reason));
+  } catch (e) {
+    console.error("unhandledRejection (unable to stringify):", e);
+  }
+});
+
+process.on("SIGTERM", () => {
+  console.error("Received SIGTERM - exiting");
+  process.exit(0);
+});
+
+process.on("SIGINT", () => {
+  console.error("Received SIGINT - exiting");
+  process.exit(0);
+});
+
 // ==================== CONFIG ====================
 const USE_HTTPS = process.env.HTTPS === "true";
 const PORT = parseInt(process.env.PORT || (USE_HTTPS ? "443" : "80"), 10);
@@ -843,11 +871,18 @@ app.post("/api/session/:sessionId/refresh-token", (req, res) => {
 
 function handleMobileScan(req, res, session) {
   const { deviceName, platform, joinPassword, qrPairingToken } = req.body || {};
-  if (!verifyPassword(session, joinPassword)) {
-    return res.status(403).json({ error: "Invalid join password" });
-  }
-  if (session.qrPairingToken && qrPairingToken && qrPairingToken !== session.qrPairingToken) {
-    return res.status(400).json({ error: "Invalid pairing token" });
+  
+  // QR pairing with valid qrPairingToken bypasses password check
+  if (qrPairingToken) {
+    if (!session.qrPairingToken || qrPairingToken !== session.qrPairingToken) {
+      return res.status(400).json({ error: "Invalid pairing token" });
+    }
+    // Valid qrPairingToken provided, skip password verification
+  } else {
+    // Manual pairing without qrPairingToken still requires password
+    if (!verifyPassword(session, joinPassword)) {
+      return res.status(403).json({ error: "Invalid join password" });
+    }
   }
 
   const token = createMobileToken(session.sessionId);

@@ -84,8 +84,9 @@ class Session {
     const now = nowIso();
     this.sessionId = sessionId;
     this.pairingCode = generatePairingCode();
-    this.pairingToken = generateToken();
-    this.qrPairingToken = generateToken();
+    const token = generateToken();
+    this.pairingToken = token;
+    this.qrPairingToken = token;
     this.joinPasswordHash = JOIN_PASSWORD ? hashText(JOIN_PASSWORD) : null;
     this.status = "pending";
     this.hostname = null;
@@ -123,6 +124,10 @@ function nowIso() {
 
 function generatePairingCode() {
   return Math.random().toString(36).slice(2, 8).toUpperCase();
+}
+
+function generateSessionId() {
+  return String(Math.floor(100000000 + Math.random() * 900000000));
 }
 
 function generateToken() {
@@ -214,11 +219,37 @@ function verifyPassword(session, password) {
   return hashText(password) === required;
 }
 
-function getOrCreateSession(sessionId) {
-  if (!sessions.has(sessionId)) {
-    sessions.set(sessionId, new Session(sessionId));
+function findSession(idOrCode) {
+  if (!idOrCode) return null;
+  const raw = String(idOrCode).trim();
+  if (sessions.has(raw)) return sessions.get(raw);
+
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length >= 6) {
+    for (const s of sessions.values()) {
+      const sDigits = String(s.sessionId).replace(/\D/g, "");
+      if (sDigits === digits || sDigits.slice(0, 9) === digits.slice(0, 9)) {
+        return s;
+      }
+    }
   }
-  return sessions.get(sessionId);
+
+  const upper = raw.toUpperCase();
+  for (const s of sessions.values()) {
+    if (String(s.pairingCode || "").toUpperCase() === upper) {
+      return s;
+    }
+  }
+
+  return null;
+}
+
+function getOrCreateSession(sessionId) {
+  const existing = findSession(sessionId);
+  if (existing) return existing;
+  const created = new Session(sessionId);
+  sessions.set(sessionId, created);
+  return created;
 }
 
 function refreshSessionState(session) {
@@ -391,6 +422,7 @@ function isRelayHub(hubPath) {
 
 function sessionView(session, baseUrl) {
   const agentServerUrl = baseUrl;
+  const requiresJoinPassword = Boolean(session.joinPasswordHash || JOIN_PASSWORD);
   return {
     sessionId: session.sessionId,
     pairingCode: session.pairingCode,
@@ -402,8 +434,10 @@ function sessionView(session, baseUrl) {
     hostname: session.hostname,
     os: session.os,
     status: session.status,
+    requiresJoinPassword,
     isAgentConnected: Boolean(session.agentConnected),
     isMobileConnected: Boolean(session.mobileConnected),
+    isMobileOccupied: Boolean(session.mobileConnected),
     mobileDeviceName: session.mobileDeviceName,
     mobilePlatform: session.mobilePlatform,
     createdAt: session.createdAt,
@@ -527,7 +561,13 @@ function handleAgentHubInvocation(conn, message) {
     case "RegisterAgent": {
       const [sid, hostname, platform, joinPassword] = message.arguments || [];
       const regSession = getOrCreateSession(sid);
-      if (!verifyPassword(regSession, joinPassword)) {
+      const suppliedJoinPassword = typeof joinPassword === "string" ? joinPassword.trim() : "";
+      if (suppliedJoinPassword) {
+        regSession.joinPasswordHash = hashText(suppliedJoinPassword);
+      } else if (joinPassword === "") {
+        regSession.joinPasswordHash = null;
+      }
+      if (!verifyPassword(regSession, suppliedJoinPassword)) {
         sendCompletion(conn.ws, invocationId, undefined, "Invalid join password");
         return;
       }
@@ -777,7 +817,10 @@ app.post("/api/session/generate", (req, res) => {
   const agentId = getAuthAgentId(req);
   if (!agentId) return res.status(401).json({ error: "Unauthorized" });
 
-  const sessionId = uuidv4();
+  let sessionId = generateSessionId();
+  while (sessions.has(sessionId)) {
+    sessionId = generateSessionId();
+  }
   const session = getOrCreateSession(sessionId);
   const agent = agents.get(agentId);
   if (agent) agent.sessions.add(sessionId);
@@ -796,13 +839,12 @@ app.post("/api/session/generate", (req, res) => {
 
 // Desktop disconnect / close session
 app.delete("/api/session/:sessionId", (req, res) => {
-  const sessionId = req.params.sessionId;
-  if (!authSessionFromRequest(req, sessionId)) {
+  const session = findSession(req.params.sessionId);
+  if (!session) return res.status(404).json({ error: "Session not found" });
+
+  if (!authSessionFromRequest(req, session.sessionId)) {
     return res.status(401).json({ error: "Unauthorized" });
   }
-
-  const session = sessions.get(sessionId);
-  if (!session) return res.status(404).json({ error: "Session not found" });
 
   session.status = "closed";
   session.lastActiveAt = nowIso();
@@ -821,7 +863,7 @@ app.delete("/api/session/:sessionId", (req, res) => {
 
 // Session status
 app.get("/api/session/:sessionId/status", (req, res) => {
-  const session = sessions.get(req.params.sessionId);
+  const session = findSession(req.params.sessionId);
   if (!session) return res.status(404).json({ error: "Session not found" });
   return res.json({
     ...sessionView(session, getPublicUrl(req)),
@@ -830,13 +872,13 @@ app.get("/api/session/:sessionId/status", (req, res) => {
 });
 
 app.get("/api/session/:sessionId", (req, res) => {
-  const session = sessions.get(req.params.sessionId);
+  const session = findSession(req.params.sessionId);
   if (!session) return res.status(404).json({ error: "Session not found" });
   return res.json(sessionView(session, getPublicUrl(req)));
 });
 
 app.get("/api/session/:sessionId/alive", (req, res) => {
-  const session = sessions.get(req.params.sessionId);
+  const session = findSession(req.params.sessionId);
   if (!session) return res.status(404).json({ error: "Session not found" });
   return res.json({
     alive: true,
@@ -850,9 +892,9 @@ app.get("/api/session/:sessionId/alive", (req, res) => {
 });
 
 app.post("/api/session/:sessionId/refresh-token", (req, res) => {
-  const session = sessions.get(req.params.sessionId);
+  const session = findSession(req.params.sessionId);
   if (!session) return res.status(404).json({ error: "Session not found" });
-  if (!authSessionFromRequest(req, req.params.sessionId) && !getAuthAgentId(req)) {
+  if (!authSessionFromRequest(req, session.sessionId) && !getAuthAgentId(req)) {
     return res.status(401).json({ error: "Unauthorized" });
   }
 
@@ -872,18 +914,22 @@ app.post("/api/session/:sessionId/refresh-token", (req, res) => {
 function handleMobileScan(req, res, session) {
   const { deviceName, platform, joinPassword, qrPairingToken } = req.body || {};
   
-  // QR pairing with valid qrPairingToken bypasses password check
-  if (qrPairingToken && session.qrPairingToken && qrPairingToken !== session.qrPairingToken) {
+  // QR pairing with valid qrPairingToken bypasses password check.
+  // Desktop puts pairingToken into the QR code; mobile sends it as qrPairingToken.
+  const hasValidQrToken = Boolean(
+    qrPairingToken && (
+      (session.qrPairingToken && qrPairingToken === session.qrPairingToken) ||
+      (session.pairingToken && qrPairingToken === session.pairingToken)
+    )
+  );
+
+  if (qrPairingToken && !hasValidQrToken) {
     return res.status(400).json({ error: "Invalid pairing token" });
   }
-  
-  // If no qrPairingToken is provided, check if password is required
-  // If no password is set, allow connection without authentication
-  if (!qrPairingToken && session.qrPairingToken && !session.joinPasswordHash && !JOIN_PASSWORD) {
-    // Allow connection without authentication when no password is set
-  } else if (!qrPairingToken) {
-    // Manual pairing without qrPairingToken still requires password
-    if (!verifyPassword(session, joinPassword)) {
+
+  if (!hasValidQrToken) {
+    const passwordRequired = Boolean(session.joinPasswordHash || JOIN_PASSWORD);
+    if (passwordRequired && !verifyPassword(session, joinPassword)) {
       return res.status(403).json({ error: "Invalid join password" });
     }
   }
@@ -913,14 +959,13 @@ function handleMobileScan(req, res, session) {
 }
 
 app.post("/api/pairing/:pairingCode/scan", (req, res) => {
-  const pairingCode = String(req.params.pairingCode || "").toUpperCase();
-  const session = [...sessions.values()].find((s) => String(s.pairingCode || "").toUpperCase() === pairingCode);
+  const session = findSession(req.params.pairingCode);
   if (!session) return res.status(404).json({ error: "Invalid pairing code" });
   return handleMobileScan(req, res, session);
 });
 
 app.post("/api/session/:sessionId/scan", (req, res) => {
-  const session = sessions.get(req.params.sessionId);
+  const session = findSession(req.params.sessionId);
   if (!session) return res.status(404).json({ error: "Session not found" });
   return handleMobileScan(req, res, session);
 });
@@ -929,26 +974,41 @@ app.post("/api/session/:sessionId/scan", (req, res) => {
 app.post("/api/mobile/pair", (req, res) => {
   const { pairingCode } = req.body || {};
   if (!pairingCode) return res.status(400).json({ error: "pairingCode required" });
-  const session = [...sessions.values()].find((s) => String(s.pairingCode || "").toUpperCase() === String(pairingCode).toUpperCase());
+  const session = findSession(pairingCode);
   if (!session) return res.status(404).json({ error: "Invalid pairing code" });
   return handleMobileScan(req, res, session);
 });
 
 app.get("/api/mobile/session/:sessionId", (req, res) => {
   const sessionId = getAuthSessionId(req);
-  if (!sessionId || sessionId !== req.params.sessionId) {
+  const session = findSession(req.params.sessionId);
+  if (!session) return res.status(404).json({ error: "Session not found" });
+  if (!sessionId || (sessionId !== session.sessionId && sessionId !== req.params.sessionId)) {
     return res.status(401).json({ error: "Unauthorized" });
   }
-  const session = sessions.get(sessionId);
-  if (!session) return res.status(404).json({ error: "Session not found" });
   return res.json({
-    sessionId,
+    sessionId: session.sessionId,
     agentConnected: Boolean(session.agentConnected),
     mobileConnected: Boolean(session.mobileConnected),
     hostname: session.hostname,
     os: session.os
   });
 });
+
+for (const hubPath of ["/agentHub", "/terminalHub", "/clipboardHub", "/filesHub"]) {
+  app.post(`${hubPath}/negotiate`, (req, res) => {
+    const tokenInfo = connectionInfoFromToken(req, hubPath);
+    if (tokenInfo.kind !== "agent" && tokenInfo.kind !== "mobile") {
+      return res.status(401).json({ error: "Unauthorized" });
+    }
+    const connectionId = uuidv4();
+    negotiatedConnections.set(connectionId, {
+      hubPath,
+      expiresAt: Date.now() + 5 * 60 * 1000
+    });
+    return res.json(negotiatePayload(connectionId));
+  });
+}
 
 // ==================== WEBSOCKET / SIGNALR ====================
 function createWebSocketServer() {
@@ -1018,27 +1078,32 @@ function setupWebSocket(server) {
     ws.on("message", (data) => {
       const decoded = decodeWsMessage(data);
       if (!conn.handshakeDone) {
-        if (decoded.type !== "text") {
+        const handshakeText = decoded.type === "text"
+          ? decoded.text
+          : decoded.type === "binary"
+            ? decoded.buffer.toString("utf8")
+            : null;
+        if (handshakeText === null) {
           sendClose(ws, "Invalid SignalR handshake");
           ws.close();
           return;
         }
 
-        const handshake = parseHandshake(decoded.text);
+        const handshake = parseHandshake(handshakeText);
         if (handshake.error) {
-          ws.send(Buffer.from(JSON.stringify({ error: handshake.error }) + RECORD_SEPARATOR));
+          ws.send(JSON.stringify({ error: handshake.error }) + RECORD_SEPARATOR);
           ws.close();
           return;
         }
 
         if (!handshake.done || !handshake.request || handshake.request.protocol !== "messagepack") {
-          ws.send(Buffer.from(JSON.stringify({ error: "Unsupported hub protocol" }) + RECORD_SEPARATOR));
+          ws.send(JSON.stringify({ error: "Unsupported hub protocol" }) + RECORD_SEPARATOR);
           ws.close();
           return;
         }
 
         conn.handshakeDone = true;
-        ws.send(Buffer.from("{}" + RECORD_SEPARATOR));
+        ws.send("{}" + RECORD_SEPARATOR);
 
         const tail = String(handshake.remaining || "").trim();
         if (tail) {

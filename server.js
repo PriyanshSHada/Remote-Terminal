@@ -389,7 +389,13 @@ allocInvocationId.seed = 0;
 
 function extractSessionIdFromMessage(conn, msg) {
   if (msg?.arguments && msg.arguments.length > 0 && typeof msg.arguments[0] === "string") {
+    if (process.env.DEBUG_PEER_LOOKUP === "1") {
+      console.log(`extractSessionIdFromMessage: got sessionId=${msg.arguments[0]} from message arguments`);
+    }
     return msg.arguments[0];
+  }
+  if (process.env.DEBUG_PEER_LOOKUP === "1") {
+    console.log(`extractSessionIdFromMessage: using conn.sessionId=${conn.sessionId}`);
   }
   return conn.sessionId || null;
 }
@@ -550,6 +556,9 @@ function relayInvocation(sourceConn, message, session, hubPath) {
   // DEBUG: Log when relay invocation is called
   if (process.env.DEBUG_PEER_LOOKUP === "1") {
     console.log(`relayInvocation: hubPath=${hubPath}, sourceRole=${sourceConn.role}, source=${connectionLabel(sourceConn)}`);
+    console.log(`  sourceConn.hubPath=${sourceConn.hubPath}, sourceConn.boundHubPath=${sourceConn.boundHubPath}`);
+    console.log(`  session.sessionId=${session?.sessionId}, session.status=${session?.status}`);
+    console.log(`  session.mobileConnected=${session?.mobileConnected}, session.agentConnected=${session?.agentConnected}`);
   }
   const peerConn = getPeerConnection(session, hubPath, sourceConn.role);
   const invocationId = message.invocationId;
@@ -687,6 +696,9 @@ function handleAgentHubInvocation(conn, message) {
 
 function handleRelayHubInvocation(conn, message, hubPath) {
   const sessionId = extractSessionIdFromMessage(conn, message);
+  if (process.env.DEBUG_PEER_LOOKUP === "1") {
+    console.log(`handleRelayHubInvocation: sessionId=${sessionId}, hubPath=${hubPath}, role=${conn.role}, method=${message?.target}`);
+  }
   const session = sessionId ? getOrCreateSession(sessionId) : null;
   const invocationId = message.invocationId;
   const method = message.target;

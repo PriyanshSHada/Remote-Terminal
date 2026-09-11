@@ -270,18 +270,25 @@ function refreshSessionState(session) {
 }
 
 function setHubConnection(session, hubPath, role, conn) {
-  if (!session || !session.hubs[hubPath]) return;
-  const hub = session.hubs[hubPath];
+  // Remove / prefix if present for hub lookup
+  const hubKey = hubPath.startsWith("/") ? hubPath.slice(1) : hubPath;
+  if (!session || !session.hubs[hubKey]) return;
+  const hub = session.hubs[hubKey];
   hub[role] = conn;
   conn.sessionId = session.sessionId;
   conn.boundHubPath = hubPath;
   conn.role = role;
+  if (process.env.DEBUG_PEER_LOOKUP === "1") {
+    console.log(`setHubConnection: hubPath=${hubPath}, hubKey=${hubKey}, role=${role}, conn=${connectionLabel(conn)}`);
+  }
   refreshSessionState(session);
 }
 
 function clearHubConnection(session, hubPath, role, conn) {
-  if (!session || !session.hubs[hubPath]) return;
-  const hub = session.hubs[hubPath];
+  // Remove / prefix if present for hub lookup
+  const hubKey = hubPath.startsWith("/") ? hubPath.slice(1) : hubPath;
+  if (!session || !session.hubs[hubKey]) return;
+  const hub = session.hubs[hubKey];
   if (hub[role] === conn) hub[role] = null;
   refreshSessionState(session);
 }
@@ -290,10 +297,23 @@ function getPeerConnection(session, hubPath, role) {
   if (!session) return null;
   const peerRole = role === "agent" ? "mobile" : "agent";
   
+  // Remove / prefix if present for hub lookup
+  const hubKey = hubPath.startsWith("/") ? hubPath.slice(1) : hubPath;
+  
+  if (process.env.DEBUG_PEER_LOOKUP === "1") {
+    console.log(`getPeerConnection: hubPath=${hubPath}, hubKey=${hubKey}, role=${role}, peerRole=${peerRole}`);
+  }
+  
   // Check the same hub first (most common case)
-  if (session.hubs[hubPath]) {
-    const sameHubPeer = session.hubs[hubPath][peerRole];
-    if (sameHubPeer) return sameHubPeer;
+  if (session.hubs[hubKey]) {
+    const sameHubPeer = session.hubs[hubKey][peerRole];
+    if (sameHubPeer) {
+      if (process.env.DEBUG_PEER_LOOKUP === "1") console.log(`  -> Found in same hub: ${connectionLabel(sameHubPeer)}`);
+      return sameHubPeer;
+    }
+    if (process.env.DEBUG_PEER_LOOKUP === "1") console.log(`  -> No peer in same hub: ${hubKey}.${peerRole} is ${sameHubPeer ? 'connection' : 'null'}`);
+  } else {
+    if (process.env.DEBUG_PEER_LOOKUP === "1") console.log(`  -> Hub not found: ${hubKey}`);
   }
   
   // If not found in same hub, check all other hubs for the peer
@@ -301,11 +321,18 @@ function getPeerConnection(session, hubPath, role) {
   // but relay is happening through terminalHub
   const allHubs = ["terminalHub", "clipboardHub", "filesHub", "agentHub"];
   for (const h of allHubs) {
-    if (h !== hubPath && session.hubs[h] && session.hubs[h][peerRole]) {
+    if (h !== hubKey && session.hubs[h] && session.hubs[h][peerRole]) {
+      if (process.env.DEBUG_PEER_LOOKUP === "1") console.log(`  -> Found in hub ${h}: ${connectionLabel(session.hubs[h][peerRole])}`);
       return session.hubs[h][peerRole];
+    }
+    if (process.env.DEBUG_PEER_LOOKUP === "1") {
+      const exists = session.hubs[h] ? "exists" : "missing";
+      const peer = session.hubs[h] ? session.hubs[h][peerRole] : null;
+      console.log(`  -> Skipping hub ${h} (${exists}): ${peerRole}=${peer ? 'connection' : 'null'}`);
     }
   }
   
+  if (process.env.DEBUG_PEER_LOOKUP === "1") console.log(`  -> No peer found`);
   return null;
 }
 
@@ -512,11 +539,19 @@ function notifySessionDisconnected(session) {
 }
 
 function relayInvocation(sourceConn, message, session, hubPath) {
+  // DEBUG: Log when relay invocation is called
+  if (process.env.DEBUG_PEER_LOOKUP === "1") {
+    console.log(`relayInvocation: hubPath=${hubPath}, sourceRole=${sourceConn.role}, source=${connectionLabel(sourceConn)}`);
+  }
   const peerConn = getPeerConnection(session, hubPath, sourceConn.role);
   const invocationId = message.invocationId;
   const shouldExpectCompletion = invocationId !== undefined && invocationId !== null;
 
   if (!peerConn) {
+    if (process.env.DEBUG_PEER_LOOKUP === "1") {
+      console.log(`relayInvocation: peerConn is null! session status: mobile=${session.mobileConnected}, agent=${session.agentConnected}`);
+      console.log(`  session.hubs: terminal=${!!session.hubs.terminalHub.mobile || !!session.hubs.terminalHub.agent}, clipboard=${!!session.hubs.clipboardHub.mobile || !!session.hubs.clipboardHub.agent}, files=${!!session.hubs.filesHub.mobile || !!session.hubs.filesHub.agent}, agentHub=${!!session.hubs.agentHub.agent}`);
+    }
     if (shouldExpectCompletion) {
       sendCompletion(sourceConn.ws, invocationId, undefined, "Peer is not connected");
     }

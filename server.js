@@ -700,6 +700,11 @@ function handleRelayHubInvocation(conn, message, hubPath) {
 
   setHubConnection(session, hubPath, conn.role, conn);
 
+  if (process.env.DEBUG_PEER_LOOKUP === "1") {
+    console.log(`handleRelayHubInvocation: method=${method}, hubPath=${hubPath}, role=${conn.role}, sessionId=${sessionId}`);
+    console.log(`  session.hubs before relay: terminal=${!!session.hubs.terminalHub.mobile || !!session.hubs.terminalHub.agent}, clipboard=${!!session.hubs.clipboardHub.mobile || !!session.hubs.clipboardHub.agent}, files=${!!session.hubs.filesHub.mobile || !!session.hubs.filesHub.agent}, agentHub=${!!session.hubs.agentHub.agent}`);
+  }
+
   if (conn.role === "mobile") {
     session.mobileDeviceName = session.mobileDeviceName || null;
     session.mobilePlatform = session.mobilePlatform || null;

@@ -294,7 +294,10 @@ function clearHubConnection(session, hubPath, role, conn) {
 }
 
 function getPeerConnection(session, hubPath, role) {
-  if (!session) return null;
+  if (!session) {
+    if (process.env.DEBUG_PEER_LOOKUP === "1") console.log(`getPeerConnection: session is null`);
+    return null;
+  }
   const peerRole = role === "agent" ? "mobile" : "agent";
   
   // Remove / prefix if present for hub lookup
@@ -302,6 +305,11 @@ function getPeerConnection(session, hubPath, role) {
   
   if (process.env.DEBUG_PEER_LOOKUP === "1") {
     console.log(`getPeerConnection: hubPath=${hubPath}, hubKey=${hubKey}, role=${role}, peerRole=${peerRole}`);
+    console.log(`  session.hubs keys: ${Object.keys(session.hubs).join(", ")}`);
+    console.log(`  session.hubs.agentHub.agent: ${session.hubs.agentHub.agent ? connectionLabel(session.hubs.agentHub.agent) : "null"}`);
+    console.log(`  session.hubs.terminalHub: agent=${session.hubs.terminalHub.agent ? connectionLabel(session.hubs.terminalHub.agent) : "null"}, mobile=${session.hubs.terminalHub.mobile ? connectionLabel(session.hubs.terminalHub.mobile) : "null"}`);
+    console.log(`  session.hubs.clipboardHub: agent=${session.hubs.clipboardHub.agent ? connectionLabel(session.hubs.clipboardHub.agent) : "null"}, mobile=${session.hubs.clipboardHub.mobile ? connectionLabel(session.hubs.clipboardHub.mobile) : "null"}`);
+    console.log(`  session.hubs.filesHub: agent=${session.hubs.filesHub.agent ? connectionLabel(session.hubs.filesHub.agent) : "null"}, mobile=${session.hubs.filesHub.mobile ? connectionLabel(session.hubs.filesHub.mobile) : "null"}`);
   }
   
   // Check the same hub first (most common case)

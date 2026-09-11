@@ -583,9 +583,7 @@ function handleAgentHubInvocation(conn, message) {
         pairingCode: regSession.pairingCode,
         pairingToken: regSession.pairingToken,
         qrPairingToken: regSession.qrPairingToken,
-        sessionId: regSession.sessionId,
-        agentServerUrl: getPublicUrl(req),
-        serverUrl: getPublicUrl(req)
+        sessionId: regSession.sessionId
       });
       notifyAgentConnected(regSession);
       return;

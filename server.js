@@ -465,7 +465,10 @@ function notifySessionActivated(session) {
 }
 
 function notifyAgentConnected(session) {
-  const mobileConn = session.hubs.terminalHub.mobile;
+  // Check all mobile hubs (terminal, clipboard, files)
+  const mobileConn = session.hubs.terminalHub.mobile || 
+                     session.hubs.clipboardHub.mobile || 
+                     session.hubs.filesHub.mobile;
   if (mobileConn && session.agentConnected) {
     sendInvocation(mobileConn.ws, "AgentConnected", [session.hostname, session.os]);
   }

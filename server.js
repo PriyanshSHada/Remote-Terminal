@@ -1064,7 +1064,13 @@ app.get("/api/mobile/session/:sessionId", (req, res) => {
 for (const hubPath of ["/agentHub", "/terminalHub", "/clipboardHub", "/filesHub"]) {
   app.post(`${hubPath}/negotiate`, (req, res) => {
     const tokenInfo = connectionInfoFromToken(req, hubPath);
+    if (process.env.DEBUG_PEER_LOOKUP === "1") {
+      console.log(`Negotiate: hubPath=${hubPath}, tokenKind=${tokenInfo.kind}, sessionId=${tokenInfo.sessionId}`);
+    }
     if (tokenInfo.kind !== "agent" && tokenInfo.kind !== "mobile") {
+      if (process.env.DEBUG_PEER_LOOKUP === "1") {
+        console.log(`Negotiate rejected: invalid token kind ${tokenInfo.kind}`);
+      }
       return res.status(401).json({ error: "Unauthorized" });
     }
     const connectionId = uuidv4();
@@ -1072,6 +1078,9 @@ for (const hubPath of ["/agentHub", "/terminalHub", "/clipboardHub", "/filesHub"
       hubPath,
       expiresAt: Date.now() + 5 * 60 * 1000
     });
+    if (process.env.DEBUG_PEER_LOOKUP === "1") {
+      console.log(`Negotiate success: connectionId=${connectionId}, hubPath=${hubPath}`);
+    }
     return res.json(negotiatePayload(connectionId));
   });
 }
@@ -1091,12 +1100,21 @@ function setupWebSocket(server) {
   server.on("upgrade", (req, socket, head) => {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     const hubPath = url.pathname.replace(/\/+$/, "");
+    if (process.env.DEBUG_PEER_LOOKUP === "1") {
+      console.log(`WebSocket upgrade: URL=${req.url}, hubPath=${hubPath}, isHubPath=${isHubPath(hubPath)}`);
+    }
     if (!isHubPath(hubPath)) {
+      if (process.env.DEBUG_PEER_LOOKUP === "1") {
+        console.log(`WebSocket upgrade rejected: hubPath=${hubPath} is not a valid hub path`);
+      }
       socket.destroy();
       return;
     }
 
     const connectionId = String(url.searchParams.get("id") || uuidv4());
+    if (process.env.DEBUG_PEER_LOOKUP === "1") {
+      console.log(`WebSocket negotiate: connectionId=${connectionId}, hubPath=${hubPath}`);
+    }
     negotiatedConnections.set(connectionId, {
       hubPath,
       expiresAt: Date.now() + 5 * 60 * 1000

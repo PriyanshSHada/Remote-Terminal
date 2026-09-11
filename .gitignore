@@ -3,4 +3,18 @@ node_modules/
 .DS_Store
 npm-debug.log*
 package-lock.json.tmp
-node_modules
+
+# Desktop app files (not part of relay server repo)
+agent-connection.js
+bootstrap.js
+config.json
+main.js
+RemoteTerminal-Portable-x64/
+
+# Duplicate repos (these are standalone git repos)
+remote-terminal-rebuild/
+render-backend/
+
+# Android build artifacts
+remote-terminal-rebuild/android/app/build/
+remote-terminal-rebuild/android/.gradle/

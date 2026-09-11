@@ -1136,6 +1136,10 @@ function setupWebSocket(server) {
 
     activeConnections.set(ws, conn);
 
+    if (process.env.DEBUG_PEER_LOOKUP === "1") {
+      console.log(`WebSocket connection: connectionId=${connectionId}, hubPath=${hubPath}, role=${conn.role}, sessionId=${conn.sessionId}, agentId=${conn.agentId}`);
+    }
+
     ws.on("message", (data) => {
       const decoded = decodeWsMessage(data);
       if (!conn.handshakeDone) {

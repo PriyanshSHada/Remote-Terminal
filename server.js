@@ -287,9 +287,26 @@ function clearHubConnection(session, hubPath, role, conn) {
 }
 
 function getPeerConnection(session, hubPath, role) {
-  if (!session || !session.hubs[hubPath]) return null;
+  if (!session) return null;
   const peerRole = role === "agent" ? "mobile" : "agent";
-  return session.hubs[hubPath][peerRole] || null;
+  
+  // Check the same hub first (most common case)
+  if (session.hubs[hubPath]) {
+    const sameHubPeer = session.hubs[hubPath][peerRole];
+    if (sameHubPeer) return sameHubPeer;
+  }
+  
+  // If not found in same hub, check all other hubs for the peer
+  // This handles cases where mobile connects via clipboardHub/filesHub
+  // but relay is happening through terminalHub
+  const allHubs = ["terminalHub", "clipboardHub", "filesHub", "agentHub"];
+  for (const h of allHubs) {
+    if (h !== hubPath && session.hubs[h] && session.hubs[h][peerRole]) {
+      return session.hubs[h][peerRole];
+    }
+  }
+  
+  return null;
 }
 
 function connectionLabel(conn) {

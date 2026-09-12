@@ -197,10 +197,10 @@ function getAuthSessionId(req) {
   return record.sessionId;
 }
 
-function createAgentToken(agentId) {
+function createAgentToken(agentId, sessionId) {
   const token = generateToken();
   const expiresAt = Date.now() + AGENT_TOKEN_LIFETIME_MINUTES * 60 * 1000;
-  agentTokens.set(token, { agentId, expiresAt });
+  agentTokens.set(token, { agentId, sessionId, expiresAt });
   return { token, expiresAt: new Date(expiresAt).toISOString() };
 }
 
@@ -396,6 +396,20 @@ function extractSessionIdFromMessage(conn, msg) {
   }
   if (process.env.DEBUG_PEER_LOOKUP === "1") {
     console.log(`extractSessionIdFromMessage: using conn.sessionId=${conn.sessionId}`);
+  }
+  // If conn.sessionId is null but conn.agentId is set, try to find a session from the agent's sessions
+  if (!conn.sessionId && conn.agentId) {
+    const agent = agents.get(conn.agentId);
+    if (agent && agent.sessions.size > 0) {
+      const sessionId = Array.from(agent.sessions)[0];
+      if (process.env.DEBUG_PEER_LOOKUP === "1") {
+        console.log(`extractSessionIdFromMessage: agent ${conn.agentId} has sessions, using first: ${sessionId}`);
+      }
+      return sessionId;
+    }
+    if (process.env.DEBUG_PEER_LOOKUP === "1") {
+      console.log(`extractSessionIdFromMessage: agent ${conn.agentId} has no sessions`);
+    }
   }
   return conn.sessionId || null;
 }

@@ -200,7 +200,9 @@ function getAuthSessionId(req) {
 function createAgentToken(agentId, sessionId) {
   const token = generateToken();
   const expiresAt = Date.now() + AGENT_TOKEN_LIFETIME_MINUTES * 60 * 1000;
-  agentTokens.set(token, { agentId, sessionId, expiresAt });
+  const record = { agentId, expiresAt };
+  if (sessionId) record.sessionId = sessionId;
+  agentTokens.set(token, record);
   return { token, expiresAt: new Date(expiresAt).toISOString() };
 }
 
@@ -465,7 +467,7 @@ function connectionInfoFromToken(req, hubPath) {
   if (!token) return { kind: "anonymous", token: null, sessionId: null };
   const agentRecord = agentTokens.get(token);
   if (agentRecord && agentRecord.expiresAt >= Date.now()) {
-    return { kind: "agent", token, sessionId: null, agentId: agentRecord.agentId };
+    return { kind: "agent", token, sessionId: agentRecord.sessionId || null, agentId: agentRecord.agentId };
   }
   const mobileRecord = mobileTokens.get(token);
   if (mobileRecord && mobileRecord.expiresAt >= Date.now()) {

@@ -1030,15 +1030,10 @@ function handleMobileScan(req, res, session) {
 
   const token = createMobileToken(session.sessionId);
   session.sessionToken = token.token;
-  session.mobileConnected = true;
   session.mobileDeviceName = deviceName || session.mobileDeviceName || null;
   session.mobilePlatform = platform || session.mobilePlatform || null;
   session.mobileClientIp = req.ip;
-  session.status = session.agentConnected ? "active" : "scanned";
   session.lastActiveAt = nowIso();
-
-  notifySessionActivated(session);
-  notifyMobilePresence(session, true);
 
   return res.json({
     sessionId: session.sessionId,

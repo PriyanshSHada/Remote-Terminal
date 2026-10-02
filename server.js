@@ -718,6 +718,11 @@ function handleRelayHubInvocation(conn, message, hubPath) {
   const session = sessionId ? getOrCreateSession(sessionId) : null;
   const invocationId = message.invocationId;
   const method = message.target;
+  const completeLocally = (error) => {
+    if (invocationId === undefined || invocationId === null) return;
+    if (error) sendCompletion(conn.ws, invocationId, undefined, error);
+    else sendCompletion(conn.ws, invocationId, null);
+  };
 
   if (!session) {
     if (invocationId !== undefined && invocationId !== null) {
@@ -740,8 +745,23 @@ function handleRelayHubInvocation(conn, message, hubPath) {
   }
 
   switch (method) {
+    case "BindAgentChannel": {
+      if (conn.role !== "agent") {
+        completeLocally("Only the agent can bind this channel");
+        return;
+      }
+      refreshSessionState(session);
+      notifyAgentConnected(session);
+      completeLocally();
+      return;
+    }
+
     case "ActivateSession":
     case "BindMobileChannel": {
+      if (conn.role !== "mobile") {
+        completeLocally("Only the mobile client can activate this session");
+        return;
+      }
       session.mobileDeviceName = message.arguments?.[1] ?? session.mobileDeviceName;
       session.mobilePlatform = message.arguments?.[2] ?? session.mobilePlatform;
       session.mobileClientIp = conn.remoteAddress;
@@ -749,13 +769,19 @@ function handleRelayHubInvocation(conn, message, hubPath) {
       notifySessionActivated(session);
       notifyAgentConnected(session);
       notifyMobilePresence(session, true);
-      break;
+      completeLocally();
+      return;
     }
 
     case "HeartbeatMobile": {
+      if (conn.role !== "mobile") {
+        completeLocally("Only the mobile client can send this heartbeat");
+        return;
+      }
       session.lastMobileHeartbeatAt = nowIso();
       refreshSessionState(session);
-      break;
+      completeLocally();
+      return;
     }
 
     case "DisconnectSession":
@@ -769,12 +795,14 @@ function handleRelayHubInvocation(conn, message, hubPath) {
         notifySessionDisconnected(session);
       }
       refreshSessionState(session);
-      break;
+      completeLocally();
+      return;
     }
 
     case "ReportShellCommandRunning": {
       session.lastActiveAt = nowIso();
-      break;
+      completeLocally();
+      return;
     }
 
     default:

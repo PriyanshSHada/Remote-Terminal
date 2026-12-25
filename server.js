@@ -514,10 +514,6 @@ function sessionView(session, baseUrl) {
   const requiresJoinPassword = Boolean(session.joinPasswordHash || JOIN_PASSWORD);
   return {
     sessionId: session.sessionId,
-    pairingCode: session.pairingCode,
-    pairingToken: session.pairingToken,
-    qrPairingToken: session.qrPairingToken,
-    sessionToken: session.sessionToken,
     agentServerUrl,
     serverUrl: agentServerUrl,
     hostname: session.hostname,
@@ -538,7 +534,9 @@ function authSessionFromRequest(req, sessionId) {
   const token = getRequestToken(req);
   if (!token) return false;
   const agentRecord = agentTokens.get(token);
-  if (agentRecord && agentRecord.expiresAt >= Date.now()) return true;
+  if (agentRecord && agentRecord.expiresAt >= Date.now()) {
+    return sessions.get(sessionId)?.agentId === agentRecord.agentId;
+  }
   const mobileRecord = mobileTokens.get(token);
   if (mobileRecord && mobileRecord.expiresAt >= Date.now()) {
     return mobileRecord.sessionId === sessionId;
@@ -676,16 +674,19 @@ function handleAgentHubInvocation(conn, message) {
   const method = message.target;
   const invocationId = message.invocationId;
   const sessionId = extractSessionIdFromMessage(conn, message);
-  const session = sessionId ? getOrCreateSession(sessionId) : null;
+  const session = sessionId ? sessions.get(sessionId) : null;
+  if (!session || session.agentId !== conn.agentId || session.status === "closed") {
+    if (invocationId != null) sendCompletion(conn.ws, invocationId, undefined, "Unauthorized session");
+    return;
+  }
   if (session) {
     setHubConnection(session, "/agentHub", "agent", conn);
-    session.agentId = conn.agentId || session.agentId;
   }
 
   switch (method) {
     case "RegisterAgent": {
       const [sid, hostname, platform, joinPassword] = message.arguments || [];
-      const regSession = getOrCreateSession(sid);
+      const regSession = session;
       const suppliedJoinPassword = typeof joinPassword === "string" ? joinPassword.trim() : "";
       if (suppliedJoinPassword) {
         regSession.joinPasswordHash = hashText(suppliedJoinPassword);
@@ -753,7 +754,7 @@ function handleRelayHubInvocation(conn, message, hubPath) {
   if (process.env.DEBUG_PEER_LOOKUP === "1") {
     console.log(`handleRelayHubInvocation: sessionId=${sessionId}, hubPath=${hubPath}, role=${conn.role}, method=${message?.target}`);
   }
-  const session = sessionId ? getOrCreateSession(sessionId) : null;
+  const session = sessionId ? sessions.get(sessionId) : null;
   const invocationId = message.invocationId;
   const method = message.target;
   const completeLocally = (error) => {
@@ -766,6 +767,13 @@ function handleRelayHubInvocation(conn, message, hubPath) {
     if (invocationId !== undefined && invocationId !== null) {
       sendCompletion(conn.ws, invocationId, undefined, "Session not found");
     }
+    return;
+  }
+
+  if (session.status === "closed" || (conn.role === "mobile"
+    ? mobileTokens.get(conn.token)?.sessionId !== session.sessionId
+    : session.agentId !== conn.agentId)) {
+    completeLocally("Unauthorized session");
     return;
   }
 
@@ -1056,7 +1064,7 @@ app.get("/api/session/:sessionId/alive", (req, res) => {
 app.post("/api/session/:sessionId/refresh-token", (req, res) => {
   const session = findSession(req.params.sessionId);
   if (!session) return res.status(404).json({ error: "Session not found" });
-  if (!authSessionFromRequest(req, session.sessionId) && !getAuthAgentId(req)) {
+  if (!authSessionFromRequest(req, session.sessionId)) {
     return res.status(401).json({ error: "Unauthorized" });
   }
 
@@ -1075,6 +1083,9 @@ app.post("/api/session/:sessionId/refresh-token", (req, res) => {
 
 function handleMobileScan(req, res, session) {
   const { deviceName, platform, joinPassword, qrPairingToken } = req.body || {};
+  if (session.status === "closed" || session.status === "expired") {
+    return res.status(403).json({ error: "Session is closed" });
+  }
   
   // QR pairing with valid qrPairingToken bypasses password check.
   // Desktop puts pairingToken into the QR code; mobile sends it as qrPairingToken.
@@ -1091,7 +1102,7 @@ function handleMobileScan(req, res, session) {
 
   if (!hasValidQrToken) {
     const passwordRequired = Boolean(session.joinPasswordHash || JOIN_PASSWORD);
-    if (passwordRequired && !verifyPassword(session, joinPassword)) {
+    if (!passwordRequired || !verifyPassword(session, joinPassword)) {
       return res.status(403).json({ error: "Invalid join password" });
     }
   }

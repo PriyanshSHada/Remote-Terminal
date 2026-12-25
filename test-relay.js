@@ -43,3 +43,37 @@ const boundSession = { hubs: { terminalHub: { mobile } } };
 cleanupContext.clear(boundSession, '/terminalHub', 'mobile', mobile);
 assert.equal(boundSession.hubs.terminalHub.mobile, null);
 console.log('Connection cleanup checks passed');
+
+const handlerStart = source.indexOf('function handleRelayHubInvocation(');
+const handlerEnd = source.indexOf('\nfunction handleInvocation(', handlerStart);
+const authorizationEvents = [];
+const ownedSession = { sessionId: '123', agentId: 'owner', status: 'active' };
+const authorizationContext = {
+  process: { env: {} },
+  sessions: new Map([['123', ownedSession]]),
+  mobileTokens: new Map([['phone-token', { sessionId: '456' }]]),
+  extractSessionIdFromMessage: () => '123',
+  sendCompletion: (...args) => authorizationEvents.push(args),
+  setHubConnection: () => { throw new Error('Unauthorized connection was bound'); }
+};
+vm.runInNewContext(source.slice(handlerStart, handlerEnd) + '\nthis.handle = handleRelayHubInvocation;', authorizationContext);
+authorizationContext.handle({ role: 'mobile', token: 'phone-token', ws: 'phone' }, { target: 'BindMobileChannel', invocationId: '1' }, '/screenHub');
+authorizationContext.handle({ role: 'agent', agentId: 'other', ws: 'agent' }, { target: 'BindAgentChannel', invocationId: '2' }, '/screenHub');
+assert.equal(authorizationEvents.length, 2);
+assert.equal(authorizationEvents[0][3], 'Unauthorized session');
+assert.equal(authorizationEvents[1][3], 'Unauthorized session');
+console.log('Session ownership checks passed');
+
+const scanStart = source.indexOf('function handleMobileScan(');
+const scanEnd = source.indexOf('\napp.post("/api/pairing/', scanStart);
+const scanContext = { JOIN_PASSWORD: null, verifyPassword: () => false };
+vm.runInNewContext(source.slice(scanStart, scanEnd) + '\nthis.scan = handleMobileScan;', scanContext);
+function scanStatus(session, body) {
+  let status;
+  const response = { status(value) { status = value; return this; }, json() { return this; } };
+  scanContext.scan({ body }, response, session);
+  return status;
+}
+assert.equal(scanStatus({ status: 'active' }, {}), 403);
+assert.equal(scanStatus({ status: 'closed', qrPairingToken: 'secret' }, { qrPairingToken: 'secret' }), 403);
+console.log('Pairing authorization checks passed');

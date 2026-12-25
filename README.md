@@ -97,6 +97,8 @@ PORT=5085 node server.js
 - Always use HTTPS in production
 - Set `AGENT_SECRET` so random agents cannot bootstrap
 - Set `JOIN_PASSWORD` so only authorized phones can pair
+- Pairing without a QR token requires a configured join password. Session IDs
+  and pairing codes alone cannot authorize a phone.
 - Keep your SSL certificates up to date
 - Firewall the server so only necessary ports are open
 
@@ -114,23 +116,31 @@ This is a community-compatible relay implementation. It covers:
 
 ## Live screen sharing and remote input
 
+**Experimental:** the files under `screen-control-work/` are a development
+prototype. The desktop bridge has not been verified on Wayland, remote mouse
+and keyboard injection is not implemented, and no completed APK is included.
+Deploying the relay alone does not enable screen control in existing apps.
+
 The relay now exposes an authenticated SignalR MessagePack endpoint at
-`/screenHub`. Both the desktop agent and mobile client must connect to it with
-the same session token they use for the other hubs. The server relays the
+`/screenHub`. The desktop agent uses its agent access token and the mobile
+client uses its paired session token. Each first binds with `BindAgentChannel`
+or `BindMobileChannel`, passing the session ID. Every invocation below must
+also include the session ID as its first argument; desktop callbacks receive
+that ID, while mobile callbacks do not. The server relays the
 following contract; it does not capture a screen or inject input on its own.
 
 | Direction | Client invokes | Peer receives |
 | --- | --- | --- |
-| Mobile → desktop | `StartScreenShare(options)` | `OnStartScreenShare(options)` |
-| Mobile → desktop | `StopScreenShare()` | `OnStopScreenShare()` |
-| Mobile → desktop | `SendMouseEvent(event)` | `OnMouseEvent(event)` |
-| Mobile → desktop | `SendKeyboardEvent(event)` | `OnKeyboardEvent(event)` |
-| Mobile → desktop | `SetScreenQuality(options)` | `OnSetScreenQuality(options)` |
-| Desktop → mobile | `ScreenShareStarted(info)` | `ScreenShareStarted(info)` |
-| Desktop → mobile | `ScreenFrame(frame)` | `ReceiveScreenFrame(frame)` |
-| Desktop → mobile | `ScreenMetrics(metrics)` | `ScreenMetrics(metrics)` |
-| Desktop → mobile | `ScreenShareStopped()` | `ScreenShareStopped()` |
-| Desktop → mobile | `ScreenShareError(message)` | `ScreenShareError(message)` |
+| Mobile → desktop | `StartScreenShare(sessionId, options)` | `OnStartScreenShare(sessionId, options)` |
+| Mobile → desktop | `StopScreenShare(sessionId)` | `OnStopScreenShare(sessionId)` |
+| Mobile → desktop | `SendMouseEvent(sessionId, event)` | `OnMouseEvent(sessionId, event)` |
+| Mobile → desktop | `SendKeyboardEvent(sessionId, event)` | `OnKeyboardEvent(sessionId, event)` |
+| Mobile → desktop | `SetScreenQuality(sessionId, options)` | `OnSetScreenQuality(sessionId, options)` |
+| Desktop → mobile | `ScreenShareStarted(sessionId, info)` | `ScreenShareStarted(info)` |
+| Desktop → mobile | `ScreenFrame(sessionId, frame)` | `ReceiveScreenFrame(frame)` |
+| Desktop → mobile | `ScreenMetrics(sessionId, metrics)` | `ScreenMetrics(metrics)` |
+| Desktop → mobile | `ScreenShareStopped(sessionId)` | `ScreenShareStopped()` |
+| Desktop → mobile | `ScreenShareError(sessionId, message)` | `ScreenShareError(message)` |
 
 Use normalized pointer coordinates (`x` and `y` from `0` to `1`) in mouse
 events so the desktop agent can map them to the current display size. Keyboard

@@ -55,7 +55,9 @@ process.on("SIGINT", () => {
 
 // ==================== CONFIG ====================
 const USE_HTTPS = process.env.HTTPS === "true";
-const PORT = parseInt(process.env.PORT || (USE_HTTPS ? "443" : "80"), 10);
+// Managed platforms (including Northflank) normally provide PORT.  Use 8080
+// when they do not so the container and its declared port stay in sync.
+const PORT = parseInt(process.env.PORT || (USE_HTTPS ? "443" : "8080"), 10);
 const HOST = process.env.HOST || "0.0.0.0";
 const PUBLIC_SERVER_URL = normalizeOptionalUrl(process.env.PUBLIC_SERVER_URL || process.env.SERVER_URL || "");
 const AGENT_SECRET = process.env.AGENT_SECRET || null;
@@ -168,15 +170,21 @@ function corsOriginAllowed(origin) {
 
 function getPublicUrl(req) {
   if (PUBLIC_SERVER_URL) return PUBLIC_SERVER_URL;
-  const protocol = req.headers["x-forwarded-proto"] || (USE_HTTPS ? "https" : "http");
-  const host = req.headers["x-forwarded-host"] || req.headers.host || `${HOST}:${PORT}`;
+  // Proxies may append a comma-separated forwarding chain.  The first value
+  // is the public-facing request scheme/host.
+  const forwardedProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim();
+  const forwardedHost = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
+  const protocol = forwardedProto || (USE_HTTPS ? "https" : "http");
+  const host = forwardedHost || req.headers.host || `${HOST}:${PORT}`;
   return `${protocol}://${host}`.replace(/\/+$/, "");
 }
 
 function getRequestToken(req) {
   const auth = req.headers.authorization;
   if (auth && auth.startsWith("Bearer ")) return auth.slice(7).trim();
-  const queryToken = req.query?.access_token;
+  // WebSocket upgrades receive a Node HTTP request, not an Express request,
+  // so req.query is absent there. SignalR clients can send the token in the URL.
+  const queryToken = req.query?.access_token || new URL(req.url || "/", "http://localhost").searchParams.get("access_token");
   if (typeof queryToken === "string" && queryToken.trim()) return queryToken.trim();
   return null;
 }
@@ -1152,7 +1160,7 @@ function setupWebSocket(server) {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     const hubPath = url.pathname.replace(/\/+$/, "");
     if (process.env.DEBUG_PEER_LOOKUP === "1") {
-      console.log(`WebSocket upgrade: URL=${req.url}, hubPath=${hubPath}, isHubPath=${isHubPath(hubPath)}`);
+      console.log(`WebSocket upgrade: hubPath=${hubPath}, isHubPath=${isHubPath(hubPath)}`);
     }
     if (!isHubPath(hubPath)) {
       if (process.env.DEBUG_PEER_LOOKUP === "1") {
@@ -1196,7 +1204,11 @@ function setupWebSocket(server) {
       pendingRelayIds: new Set()
     };
 
-    if (tokenInfo.kind === "invalid") {
+    // Do not permit a client to bypass SignalR negotiation by opening a hub
+    // directly without its bearer/access_token.  Apart from being unsafe, it
+    // makes an anonymous connection look like an agent and produces confusing
+    // pairing failures.
+    if (tokenInfo.kind !== "agent" && tokenInfo.kind !== "mobile") {
       sendClose(ws, "Unauthorized");
       ws.close();
       return;
@@ -1269,6 +1281,15 @@ function setupWebSocket(server) {
       console.error("WebSocket error:", error?.message || error);
     });
   });
+
+  // SignalR clients expect server traffic within their server timeout even
+  // when the terminal is idle. WebSocket-level pings alone are not sufficient.
+  const pingTimer = setInterval(() => {
+    for (const [ws, conn] of activeConnections) {
+      if (conn.handshakeDone && ws.readyState === 1) sendMessage(ws, { type: 6 });
+    }
+  }, 15000);
+  server.on("close", () => clearInterval(pingTimer));
 
   return wss;
 }

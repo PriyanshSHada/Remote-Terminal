@@ -30,7 +30,7 @@ Set environment variables:
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `PORT` | No | 443 (HTTPS) / 80 (HTTP) | HTTP server port |
+| `PORT` | No | `8080` (managed container) / `443` when `HTTPS=true` | HTTP server port |
 | `HOST` | No | 0.0.0.0 | Bind address |
 | `HTTPS` | No on Northflank | false | Enable HTTPS for local/self-managed TLS only |
 | `SSL_KEY_FILE` | If HTTPS | - | Path to SSL private key |
@@ -51,8 +51,10 @@ Set environment variables:
 1. Create a new Northflank service from this repository.
 2. Use the Dockerfile build option.
 3. Set the container start command to `npm start` if Northflank asks for one.
-4. Set `PUBLIC_SERVER_URL` to your public Northflank URL, for example `https://your-service.northflank.app`.
-5. Leave `HTTPS=false` because Northflank terminates TLS for you.
+4. In **Ports**, expose container port `8080` as a public HTTP port. Enable WebSockets if your port settings offer that switch.
+5. Set `PUBLIC_SERVER_URL` to the exact public URL shown by Northflank, for example `https://your-service.northflank.app`. Do not use `http://0.0.0.0:8080` or an older deployment URL.
+6. Set the health check path to `/health` on port `8080`.
+7. Leave `HTTPS=false` because Northflank terminates TLS for you.
 
 ### With HTTPS on your own server
 

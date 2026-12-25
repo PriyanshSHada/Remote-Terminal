@@ -584,7 +584,11 @@ function relayInvocation(sourceConn, message, session, hubPath) {
     console.log(`  session.sessionId=${session?.sessionId}, session.status=${session?.status}`);
     console.log(`  session.mobileConnected=${session?.mobileConnected}, session.agentConnected=${session?.agentConnected}`);
   }
-  const peerConn = getPeerConnection(session, hubPath, sourceConn.role);
+  // Hub methods and client callbacks have different names and signatures in
+  // the Remote Terminal protocol. Never send a terminal request to agentHub:
+  // that connection does not implement terminal, file, or clipboard methods.
+  const hub = session.hubs[hubPath.slice(1)];
+  const peerConn = hub && hub[sourceConn.role === "mobile" ? "agent" : "mobile"];
   const invocationId = message.invocationId;
   const shouldExpectCompletion = invocationId !== undefined && invocationId !== null;
 
@@ -599,22 +603,33 @@ function relayInvocation(sourceConn, message, session, hubPath) {
     return;
   }
 
-  const forwardedInvocationId = shouldExpectCompletion ? allocInvocationId() : undefined;
-  if (shouldExpectCompletion) {
-    pendingRelays.set(forwardedInvocationId, {
-      sourceWs: sourceConn.ws,
-      sourceInvocationId: String(invocationId)
-    });
-    sourceConn.pendingRelayIds.add(forwardedInvocationId);
+  const mobileMethods = {
+    SendCommand: "OnCommand", SendInput: "OnInput", ResizeTerminal: "OnResize",
+    ConfigureWindowsShell: "ConfigureWindowsShell",
+    RequestSystemUsage: "OnRequestSystemUsage", RequestSystemUsageSharing: "OnRequestSystemUsageSharing",
+    RequestTerminalScrollback: "OnRequestTerminalScrollback", RequestTerminalDefaultPath: "OnRequestTerminalDefaultPath",
+    RequestProgramList: "OnListPrograms", RequestStartProgram: "OnStartProgram", RequestStopProgram: "OnStopProgram",
+    RequestListDirectory: "OnListDirectory", RequestFileDownload: "OnDownloadFile",
+    BeginFileUpload: "OnBeginFileUpload", UploadFileChunk: "OnUploadFileChunk",
+    RequestCompleteFileUpload: "OnCompleteFileUpload", RequestDeleteRemoteFiles: "OnDeleteRemoteFiles",
+    SendMobileClipboard: "MobileClipboard", RequestDesktopClipboard: "OnRequestDesktopClipboard"
+  };
+  const agentMethods = {
+    StreamOutput: "ReceiveOutput", ReportSystemUsage: "ReceiveSystemUsage",
+    ReportSystemUsageSharing: "ReceiveSystemUsageSharing", ReportProgramList: "ProgramListResult",
+    ReportProgramAction: "ProgramActionResult", ReportDirectoryListing: "DirectoryListResult",
+    ReportFileOperationResult: "FileOperationResult", SendDesktopClipboard: "DesktopClipboard"
+  };
+  const target = (sourceConn.role === "mobile" ? mobileMethods : agentMethods)[message.target];
+  if (!target) {
+    if (shouldExpectCompletion) sendCompletion(sourceConn.ws, invocationId, undefined, `Unknown hub method '${message.target}'`);
+    return;
   }
-
-  sendInvocation(peerConn.ws, message.target, message.arguments || [], forwardedInvocationId);
-
-  if (shouldExpectCompletion) {
-    // Most app methods are fire-and-forget. We still complete the caller once the
-    // peer finishes, but if the peer never answers, the caller will time out.
-    peerConn.pendingRelayTimeouts ??= new Map();
-  }
+  const args = message.arguments || [];
+  // Desktop callbacks expect the session ID; phone callbacks already belong
+  // to a session and expect only the remaining values.
+  sendInvocation(peerConn.ws, target, sourceConn.role === "agent" ? args.slice(1) : args);
+  if (shouldExpectCompletion) sendCompletion(sourceConn.ws, invocationId, null);
 }
 
 function handleRelayCompletion(message, sourceConn) {

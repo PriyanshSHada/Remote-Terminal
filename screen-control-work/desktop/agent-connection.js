@@ -8,7 +8,6 @@ const hub_paths_1 = require("./hub-paths");
 const node_os_1 = require("node:os");
 const network_speed_1 = require("../network/network-speed");
 const backend_fetch_1 = require("../network/backend-fetch");
-const { createScreenShareController } = require("./screen-share");
 class AgentConnection {
     static DefaultRequestTimeoutMs = 12_000;
     static HeartbeatIntervalActiveMs = 10_000;
@@ -22,8 +21,6 @@ class AgentConnection {
     terminalHub;
     clipboardHub;
     filesHub;
-    screenHub;
-    screenShare;
     agentAccessToken = "";
     agentTokenExpiresAt = 0;
     heartbeatTimer = null;
@@ -326,7 +323,6 @@ class AgentConnection {
                 this.clipboardHub.invoke("BindAgentChannel", sessionId),
                 this.filesHub.invoke("BindAgentChannel", sessionId)
             ]);
-            await this.startScreenHub(sessionId);
             this.startAgentHeartbeat(sessionId);
             await Promise.resolve(this.options.onHubReconnected?.());
         }
@@ -341,7 +337,6 @@ class AgentConnection {
         await Promise.all(this.allHubs().map((hub) => this.startHubIfNeeded(hub)));
     }
     async stopAllHubs() {
-        await this.stopScreenHub();
         await Promise.all(this.allHubs().map((hub) => hub.stop().catch(() => undefined)));
     }
     async startHubIfNeeded(hub) {
@@ -431,7 +426,6 @@ class AgentConnection {
             }
             await this.connect({ requireAllHubs: true });
             await this.bindSessionHubs(sessionId);
-            await this.startScreenHub(sessionId);
             this.sessionHubsActive = true;
             this.startAgentHeartbeat(sessionId);
         });
@@ -442,7 +436,6 @@ class AgentConnection {
     async deactivateSessionHubs() {
         const deactivation = this.sessionHubLifecycle.then(async () => {
             this.sessionHubsActive = false;
-            await this.stopScreenHub();
             await Promise.all([
                 this.terminalHub.stop().catch(() => undefined),
                 this.clipboardHub.stop().catch(() => undefined),
@@ -458,32 +451,6 @@ class AgentConnection {
             this.clipboardHub.invoke("BindAgentChannel", sessionId),
             this.filesHub.invoke("BindAgentChannel", sessionId)
         ]);
-    }
-    async startScreenHub(sessionId) {
-        if (this.screenHub?.state === signalr_1.HubConnectionState.Connected) return;
-        await this.stopScreenHub();
-        const hub = this.createHub("/screenHub");
-        const controller = createScreenShareController(hub);
-        this.screenHub = hub;
-        this.screenShare = controller;
-        hub.onclose(() => { void controller.stop(false); });
-        hub.onreconnecting(() => { void controller.stop(false); });
-        hub.onreconnected(() => { void hub.invoke("BindAgentChannel", sessionId).catch(console.error); });
-        try {
-            await hub.start();
-            await hub.invoke("BindAgentChannel", sessionId);
-        } catch (error) {
-            console.error("Screen hub unavailable", error);
-            await this.stopScreenHub();
-        }
-    }
-    async stopScreenHub() {
-        const controller = this.screenShare;
-        const hub = this.screenHub;
-        this.screenShare = undefined;
-        this.screenHub = undefined;
-        await controller?.stop(false);
-        await hub?.stop().catch(() => undefined);
     }
     async waitUntilAllHubsConnected(timeoutMs = 30_000) {
         const deadline = Date.now() + timeoutMs;

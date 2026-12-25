@@ -7,7 +7,7 @@ A Northflank-ready self-hosted relay server compatible with the current **Remote
 - Replaces the cloud backend `https://p01--render-backend--xqlzxs8pdyk7.code.run`
 - Desktop agent connects here over HTTPS
 - Mobile app connects here over HTTPS
-- Server relays terminal, clipboard, file, program-control, and live screen-control messages between them
+- Server relays terminal, clipboard, file, and program-control messages between them
 - Supports the Android app routes such as `/api/pairing/:pairingCode/scan` and `/api/session/:sessionId/scan`
 - No third-party cloud involved
 
@@ -113,46 +113,5 @@ This is a community-compatible relay implementation. It covers:
 - Clipboard forwarding
 - File operation forwarding
 - System usage and program list reports
-
-## Live screen sharing and remote input
-
-**Experimental:** the files under `screen-control-work/` are a development
-prototype. The desktop bridge has not been verified on Wayland, remote mouse
-and keyboard injection is not implemented, and no completed APK is included.
-Deploying the relay alone does not enable screen control in existing apps.
-
-The relay now exposes an authenticated SignalR MessagePack endpoint at
-`/screenHub`. The desktop agent uses its agent access token and the mobile
-client uses its paired session token. Each first binds with `BindAgentChannel`
-or `BindMobileChannel`, passing the session ID. Every invocation below must
-also include the session ID as its first argument; desktop callbacks receive
-that ID, while mobile callbacks do not. The server relays the
-following contract; it does not capture a screen or inject input on its own.
-
-| Direction | Client invokes | Peer receives |
-| --- | --- | --- |
-| Mobile → desktop | `StartScreenShare(sessionId, options)` | `OnStartScreenShare(sessionId, options)` |
-| Mobile → desktop | `StopScreenShare(sessionId)` | `OnStopScreenShare(sessionId)` |
-| Mobile → desktop | `SendMouseEvent(sessionId, event)` | `OnMouseEvent(sessionId, event)` |
-| Mobile → desktop | `SendKeyboardEvent(sessionId, event)` | `OnKeyboardEvent(sessionId, event)` |
-| Mobile → desktop | `SetScreenQuality(sessionId, options)` | `OnSetScreenQuality(sessionId, options)` |
-| Desktop → mobile | `ScreenShareStarted(sessionId, info)` | `ScreenShareStarted(info)` |
-| Desktop → mobile | `ScreenFrame(sessionId, frame)` | `ReceiveScreenFrame(frame)` |
-| Desktop → mobile | `ScreenMetrics(sessionId, metrics)` | `ScreenMetrics(metrics)` |
-| Desktop → mobile | `ScreenShareStopped(sessionId)` | `ScreenShareStopped()` |
-| Desktop → mobile | `ScreenShareError(sessionId, message)` | `ScreenShareError(message)` |
-
-Use normalized pointer coordinates (`x` and `y` from `0` to `1`) in mouse
-events so the desktop agent can map them to the current display size. Keyboard
-events should include `key`, `code`, `type` (`keydown` or `keyup`), and modifier
-flags. Frames can be JPEG/WebP byte arrays or an encoded video chunk; for a
-production-quality stream, use WebRTC for the media path and retain this hub
-for session control and input.
-
-The existing terminal, files, programs, and clipboard hubs already forward
-their updates live. The companion desktop agent needs screen-capture and
-input-injection permissions, and the mobile client needs a screen viewer plus
-an explicit input-enable control. Keep input disabled until the person at the
-desktop approves the session.
 
 If you want, I can also add a tiny reverse-proxy config example for Nginx or Caddy next.

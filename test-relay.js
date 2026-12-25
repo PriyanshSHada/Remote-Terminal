@@ -14,7 +14,7 @@ const context = {
 vm.runInNewContext(source.slice(start, end) + '\nthis.relay = relayInvocation;', context);
 const agent = { ws: 'agent' };
 const mobile = { ws: 'mobile' };
-const session = { hubs: { terminalHub: { agent, mobile }, filesHub: { agent, mobile } } };
+const session = { hubs: { terminalHub: { agent, mobile }, filesHub: { agent, mobile }, screenHub: { agent, mobile } } };
 function check(sourceConn, hub, method, args, expectedTarget, expectedArgs) {
   events.length = 0;
   context.relay(sourceConn, { target: method, arguments: args, invocationId: '1' }, session, hub);
@@ -29,6 +29,9 @@ check({ role: 'mobile', ws: 'mobile' }, '/filesHub', 'RequestListDirectory', ['1
 check({ role: 'agent', ws: 'agent' }, '/filesHub', 'ReportDirectoryListing', ['123', 'req', {}], 'DirectoryListResult', ['req', {}]);
 check({ role: 'mobile', ws: 'mobile' }, '/terminalHub', 'RequestProgramList', ['123', 'req', 0, 50, false], 'OnListPrograms', ['123', 'req', 0, 50, false]);
 check({ role: 'agent', ws: 'agent' }, '/terminalHub', 'ReportProgramList', ['123', 'req', {}], 'ProgramListResult', ['req', {}]);
+check({ role: 'mobile', ws: 'mobile' }, '/screenHub', 'SendMouseEvent', [{ type: 'move', x: 0.5, y: 0.25 }], 'OnMouseEvent', [{ type: 'move', x: 0.5, y: 0.25 }]);
+check({ role: 'mobile', ws: 'mobile' }, '/screenHub', 'SendKeyboardEvent', [{ type: 'keydown', key: 'a', code: 'KeyA' }], 'OnKeyboardEvent', [{ type: 'keydown', key: 'a', code: 'KeyA' }]);
+check({ role: 'agent', ws: 'agent' }, '/screenHub', 'ScreenFrame', ['123', { mimeType: 'image/jpeg', data: [1, 2] }], 'ReceiveScreenFrame', [{ mimeType: 'image/jpeg', data: [1, 2] }]);
 console.log('Relay protocol checks passed');
 
 const clearStart = source.indexOf('function clearHubConnection(');

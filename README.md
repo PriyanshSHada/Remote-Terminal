@@ -7,7 +7,7 @@ A Northflank-ready self-hosted relay server compatible with the current **Remote
 - Replaces the cloud backend `https://p01--render-backend--xqlzxs8pdyk7.code.run`
 - Desktop agent connects here over HTTPS
 - Mobile app connects here over HTTPS
-- Server relays terminal, clipboard, file, and program-control messages between them
+- Server relays terminal, clipboard, file, program-control, and live screen-control messages between them
 - Supports the Android app routes such as `/api/pairing/:pairingCode/scan` and `/api/session/:sessionId/scan`
 - No third-party cloud involved
 
@@ -111,5 +111,38 @@ This is a community-compatible relay implementation. It covers:
 - Clipboard forwarding
 - File operation forwarding
 - System usage and program list reports
+
+## Live screen sharing and remote input
+
+The relay now exposes an authenticated SignalR MessagePack endpoint at
+`/screenHub`. Both the desktop agent and mobile client must connect to it with
+the same session token they use for the other hubs. The server relays the
+following contract; it does not capture a screen or inject input on its own.
+
+| Direction | Client invokes | Peer receives |
+| --- | --- | --- |
+| Mobile → desktop | `StartScreenShare(options)` | `OnStartScreenShare(options)` |
+| Mobile → desktop | `StopScreenShare()` | `OnStopScreenShare()` |
+| Mobile → desktop | `SendMouseEvent(event)` | `OnMouseEvent(event)` |
+| Mobile → desktop | `SendKeyboardEvent(event)` | `OnKeyboardEvent(event)` |
+| Mobile → desktop | `SetScreenQuality(options)` | `OnSetScreenQuality(options)` |
+| Desktop → mobile | `ScreenShareStarted(info)` | `ScreenShareStarted(info)` |
+| Desktop → mobile | `ScreenFrame(frame)` | `ReceiveScreenFrame(frame)` |
+| Desktop → mobile | `ScreenMetrics(metrics)` | `ScreenMetrics(metrics)` |
+| Desktop → mobile | `ScreenShareStopped()` | `ScreenShareStopped()` |
+| Desktop → mobile | `ScreenShareError(message)` | `ScreenShareError(message)` |
+
+Use normalized pointer coordinates (`x` and `y` from `0` to `1`) in mouse
+events so the desktop agent can map them to the current display size. Keyboard
+events should include `key`, `code`, `type` (`keydown` or `keyup`), and modifier
+flags. Frames can be JPEG/WebP byte arrays or an encoded video chunk; for a
+production-quality stream, use WebRTC for the media path and retain this hub
+for session control and input.
+
+The existing terminal, files, programs, and clipboard hubs already forward
+their updates live. The companion desktop agent needs screen-capture and
+input-injection permissions, and the mobile client needs a screen viewer plus
+an explicit input-enable control. Keep input disabled until the person at the
+desktop approves the session.
 
 If you want, I can also add a tiny reverse-proxy config example for Nginx or Caddy next.

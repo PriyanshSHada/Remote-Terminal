@@ -8,7 +8,7 @@
  * - /api/session/:sessionId/status
  * - /api/session/:sessionId/refresh-token
  * - /api/session/:sessionId/alive
- * - SignalR hubs on /agentHub, /terminalHub, /clipboardHub, /filesHub
+ * - SignalR hubs on /agentHub, /terminalHub, /clipboardHub, /filesHub, /screenHub
  *
  * The mobile app uses SignalR MessagePack, so we reuse the official protocol
  * implementation instead of trying to hand-roll the binary codec.
@@ -105,7 +105,11 @@ class Session {
       agentHub: { agent: null },
       terminalHub: { agent: null, mobile: null },
       clipboardHub: { agent: null, mobile: null },
-      filesHub: { agent: null, mobile: null }
+      filesHub: { agent: null, mobile: null },
+      // Screen frames flow from agent to mobile; mouse and keyboard events
+      // flow from mobile to agent. Keeping this separate from terminal traffic
+      // prevents a large frame from delaying interactive terminal input.
+      screenHub: { agent: null, mobile: null }
     };
   }
 }
@@ -263,8 +267,8 @@ function getOrCreateSession(sessionId) {
 }
 
 function refreshSessionState(session) {
-  const hasAgent = Boolean(session.hubs.agentHub.agent || session.hubs.terminalHub.agent || session.hubs.clipboardHub.agent || session.hubs.filesHub.agent);
-  const hasMobile = Boolean(session.hubs.terminalHub.mobile || session.hubs.clipboardHub.mobile || session.hubs.filesHub.mobile);
+  const hasAgent = Boolean(session.hubs.agentHub.agent || session.hubs.terminalHub.agent || session.hubs.clipboardHub.agent || session.hubs.filesHub.agent || session.hubs.screenHub.agent);
+  const hasMobile = Boolean(session.hubs.terminalHub.mobile || session.hubs.clipboardHub.mobile || session.hubs.filesHub.mobile || session.hubs.screenHub.mobile);
   session.agentConnected = hasAgent;
   session.mobileConnected = hasMobile;
   if (!hasAgent && !hasMobile && session.status !== "closed" && session.status !== "expired") {
@@ -339,7 +343,7 @@ function getPeerConnection(session, hubPath, role) {
   // If not found in same hub, check all other hubs for the peer
   // This handles cases where mobile connects via clipboardHub/filesHub
   // but relay is happening through terminalHub
-  const allHubs = ["terminalHub", "clipboardHub", "filesHub", "agentHub"];
+  const allHubs = ["terminalHub", "clipboardHub", "filesHub", "screenHub", "agentHub"];
   for (const h of allHubs) {
     if (h !== hubKey && session.hubs[h] && session.hubs[h][peerRole]) {
       if (process.env.DEBUG_PEER_LOOKUP === "1") console.log(`  -> Found in hub ${h}: ${connectionLabel(session.hubs[h][peerRole])}`);
@@ -494,6 +498,7 @@ function hubPathFromUrl(urlString) {
     if (path === "/terminalHub") return "/terminalHub";
     if (path === "/clipboardHub") return "/clipboardHub";
     if (path === "/filesHub") return "/filesHub";
+    if (path === "/screenHub") return "/screenHub";
     return null;
   } catch {
     return null;
@@ -501,7 +506,7 @@ function hubPathFromUrl(urlString) {
 }
 
 function isRelayHub(hubPath) {
-  return hubPath === "/terminalHub" || hubPath === "/clipboardHub" || hubPath === "/filesHub";
+  return hubPath === "/terminalHub" || hubPath === "/clipboardHub" || hubPath === "/filesHub" || hubPath === "/screenHub";
 }
 
 function sessionView(session, baseUrl) {
@@ -552,7 +557,8 @@ function notifyAgentConnected(session) {
   // Check all mobile hubs (terminal, clipboard, files)
   const mobileConn = session.hubs.terminalHub.mobile || 
                      session.hubs.clipboardHub.mobile || 
-                     session.hubs.filesHub.mobile;
+                     session.hubs.filesHub.mobile ||
+                     session.hubs.screenHub.mobile;
   if (mobileConn && session.agentConnected) {
     sendInvocation(mobileConn.ws, "AgentConnected", [session.hostname, session.os]);
   }
@@ -614,13 +620,19 @@ function relayInvocation(sourceConn, message, session, hubPath) {
     RequestListDirectory: "OnListDirectory", RequestFileDownload: "OnDownloadFile",
     BeginFileUpload: "OnBeginFileUpload", UploadFileChunk: "OnUploadFileChunk",
     RequestCompleteFileUpload: "OnCompleteFileUpload", RequestDeleteRemoteFiles: "OnDeleteRemoteFiles",
-    SendMobileClipboard: "MobileClipboard", RequestDesktopClipboard: "OnRequestDesktopClipboard"
+    SendMobileClipboard: "MobileClipboard", RequestDesktopClipboard: "OnRequestDesktopClipboard",
+    StartScreenShare: "OnStartScreenShare", StopScreenShare: "OnStopScreenShare",
+    SendMouseEvent: "OnMouseEvent", SendKeyboardEvent: "OnKeyboardEvent",
+    SetScreenQuality: "OnSetScreenQuality"
   };
   const agentMethods = {
     StreamOutput: "ReceiveOutput", ReportSystemUsage: "ReceiveSystemUsage",
     ReportSystemUsageSharing: "ReceiveSystemUsageSharing", ReportProgramList: "ProgramListResult",
     ReportProgramAction: "ProgramActionResult", ReportDirectoryListing: "DirectoryListResult",
-    ReportFileOperationResult: "FileOperationResult", SendDesktopClipboard: "DesktopClipboard"
+    ReportFileOperationResult: "FileOperationResult", SendDesktopClipboard: "DesktopClipboard",
+    ScreenShareStarted: "ScreenShareStarted", ScreenShareStopped: "ScreenShareStopped",
+    ScreenShareError: "ScreenShareError", ScreenMetrics: "ScreenMetrics",
+    ScreenFrame: "ReceiveScreenFrame"
   };
   const target = (sourceConn.role === "mobile" ? mobileMethods : agentMethods)[message.target];
   if (!target) {
@@ -719,6 +731,7 @@ function handleAgentHubInvocation(conn, message) {
         clearHubConnection(session, "/terminalHub", "agent", conn);
         clearHubConnection(session, "/clipboardHub", "agent", conn);
         clearHubConnection(session, "/filesHub", "agent", conn);
+        clearHubConnection(session, "/screenHub", "agent", conn);
         notifySessionDisconnected(session);
       }
       sendCompletion(conn.ws, invocationId, null);
@@ -1002,6 +1015,8 @@ app.delete("/api/session/:sessionId", (req, res) => {
   clearHubConnection(session, "/clipboardHub", "mobile", session.hubs.clipboardHub.mobile);
   clearHubConnection(session, "/filesHub", "agent", session.hubs.filesHub.agent);
   clearHubConnection(session, "/filesHub", "mobile", session.hubs.filesHub.mobile);
+  clearHubConnection(session, "/screenHub", "agent", session.hubs.screenHub.agent);
+  clearHubConnection(session, "/screenHub", "mobile", session.hubs.screenHub.mobile);
   clearHubConnection(session, "/agentHub", "agent", session.hubs.agentHub.agent);
   refreshSessionState(session);
 
@@ -1137,7 +1152,7 @@ app.get("/api/mobile/session/:sessionId", (req, res) => {
   });
 });
 
-for (const hubPath of ["/agentHub", "/terminalHub", "/clipboardHub", "/filesHub"]) {
+for (const hubPath of ["/agentHub", "/terminalHub", "/clipboardHub", "/filesHub", "/screenHub"]) {
   app.post(`${hubPath}/negotiate`, (req, res) => {
     const tokenInfo = connectionInfoFromToken(req, hubPath);
     if (process.env.DEBUG_PEER_LOOKUP === "1") {
@@ -1167,7 +1182,7 @@ function createWebSocketServer() {
 }
 
 function isHubPath(pathname) {
-  return ["/agentHub", "/terminalHub", "/clipboardHub", "/filesHub"].includes(pathname);
+  return ["/agentHub", "/terminalHub", "/clipboardHub", "/filesHub", "/screenHub"].includes(pathname);
 }
 
 function setupWebSocket(server) {
@@ -1335,7 +1350,7 @@ function startServer() {
     const protocol = USE_HTTPS ? "https" : "http";
     console.log(`Remote Terminal self-hosted server running at ${protocol}://${HOST}:${PORT}`);
     console.log(`Health check: ${protocol}://${HOST}:${PORT}/health`);
-    console.log(`Hub endpoints: ${protocol}://${HOST}:${PORT}/agentHub, /terminalHub, /clipboardHub, /filesHub`);
+    console.log(`Hub endpoints: ${protocol}://${HOST}:${PORT}/agentHub, /terminalHub, /clipboardHub, /filesHub, /screenHub`);
     if (PUBLIC_SERVER_URL) console.log(`Public server URL: ${PUBLIC_SERVER_URL}`);
     if (AGENT_SECRET) console.log("Agent secret: enabled");
     if (JOIN_PASSWORD) console.log("Join password: enabled");

@@ -30,3 +30,13 @@ check({ role: 'agent', ws: 'agent' }, '/filesHub', 'ReportDirectoryListing', ['1
 check({ role: 'mobile', ws: 'mobile' }, '/terminalHub', 'RequestProgramList', ['123', 'req', 0, 50, false], 'OnListPrograms', ['123', 'req', 0, 50, false]);
 check({ role: 'agent', ws: 'agent' }, '/terminalHub', 'ReportProgramList', ['123', 'req', {}], 'ProgramListResult', ['req', {}]);
 console.log('Relay protocol checks passed');
+
+const clearStart = source.indexOf('function clearHubConnection(');
+const clearEnd = source.indexOf('\nfunction getPeerConnection(', clearStart);
+const cleanupContext = { refreshSessionState: () => {} };
+vm.runInNewContext(source.slice(clearStart, clearEnd) + '\nthis.clear = clearHubConnection;', cleanupContext);
+assert.doesNotThrow(() => cleanupContext.clear(session, null, 'mobile', mobile));
+const boundSession = { hubs: { terminalHub: { mobile } } };
+cleanupContext.clear(boundSession, '/terminalHub', 'mobile', mobile);
+assert.equal(boundSession.hubs.terminalHub.mobile, null);
+console.log('Connection cleanup checks passed');

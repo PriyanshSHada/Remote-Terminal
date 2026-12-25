@@ -295,9 +295,11 @@ function setHubConnection(session, hubPath, role, conn) {
 }
 
 function clearHubConnection(session, hubPath, role, conn) {
+  // A connection may close before its first bind invocation.
+  if (!session || typeof hubPath !== "string") return;
   // Remove / prefix if present for hub lookup
   const hubKey = hubPath.startsWith("/") ? hubPath.slice(1) : hubPath;
-  if (!session || !session.hubs[hubKey]) return;
+  if (!session.hubs[hubKey]) return;
   const hub = session.hubs[hubKey];
   if (hub[role] === conn) hub[role] = null;
   refreshSessionState(session);

@@ -1,11 +1,12 @@
 {
   "name": "remote-terminal-northflank-backend",
   "version": "1.0.0",
-  "description": "Render-ready self-hosted relay server for Remote Terminal",
+  "description": "Self-hosted Remote Terminal relay for Android and desktop clients",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node server.js"
+    "dev": "node server.js",
+    "test": "node test-relay.js"
   },
   "dependencies": {
     "@microsoft/signalr": "^10.0.11",
@@ -13,7 +14,6 @@
     "@msgpack/msgpack": "^3.0.0-beta2",
     "cors": "^2.8.5",
     "express": "^4.19.2",
-    "uuid": "^9.0.1",
     "ws": "^8.18.0"
   },
   "engines": {

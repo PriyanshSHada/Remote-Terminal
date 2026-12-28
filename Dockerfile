@@ -2,10 +2,10 @@ FROM node:18-alpine
 
 WORKDIR /app
 
-COPY package*.json ./
+COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
-COPY . .
+COPY server.js ./
 
 ENV NODE_ENV=production
 ENV HOST=0.0.0.0
@@ -15,4 +15,4 @@ ENV PORT=8080
 # explicit also makes the image work without a platform-provided PORT value.
 EXPOSE 8080
 
-CMD ["npm", "start"]
+CMD ["node", "server.js"]

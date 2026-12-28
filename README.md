@@ -21,7 +21,7 @@ A Northflank-ready self-hosted relay server compatible with the current **Remote
 
 ```bash
 cd render-backend
-npm install
+npm ci
 ```
 
 ## Configuration
@@ -37,8 +37,8 @@ Set environment variables:
 | `SSL_CERT_FILE` | If HTTPS | - | Path to SSL certificate |
 | `PUBLIC_SERVER_URL` | Recommended | auto-detected | Canonical URL returned to app and agent |
 | `AGENT_SECRET` | No | - | Secret required for desktop agent bootstrap |
-| `JOIN_PASSWORD` | No | - | Password required for phone pairing |
-| `ALLOWED_ORIGINS` | No | `*` | Comma-separated CORS allowlist |
+| `JOIN_PASSWORD` | No | - | Default password for manual pairing if the desktop has not set its own |
+| `ALLOWED_ORIGINS` | No | `*` | Comma-separated origins for browser HTTP and WebSocket requests |
 | `CORS_ORIGIN` | Legacy | `*` | Backward-compatible CORS setting |
 | `SESSION_TOKEN_LIFETIME_MINUTES` | No | `1440` | Lifetime for mobile session tokens |
 | `AGENT_TOKEN_LIFETIME_MINUTES` | No | `1440` | Lifetime for agent auth tokens |
@@ -71,8 +71,26 @@ node server.js
 ### HTTP (only for local testing)
 
 ```bash
-PORT=5085 node server.js
+HOST=127.0.0.1 PORT=5085 node server.js
 ```
+
+Run `npm test` from the source checkout. The suite starts a temporary relay
+on localhost and connects SignalR clients using the Android and desktop
+protocols. The offline desktop test waits 15 seconds for the activation
+timeout. No phone or desktop agent is required.
+
+## Connection troubleshooting
+
+The desktop registers on `/agentHub` while it waits for the phone. When the
+phone activates a session, the desktop opens `/terminalHub`. The relay waits
+up to 15 seconds for this channel before confirming the terminal is ready.
+If it times out, the phone slot is released. Check the desktop connection
+and retry. Opening files or clipboard alone does not mark the terminal ready.
+
+If the desktop connects but the phone cannot connect, check that both clients
+use the same relay and that only one replica is running. If you configured
+`ALLOWED_ORIGINS`, include the WebView origin sent by the Android app.
+Requests without an Origin header still require the usual authentication.
 
 ## Desktop/Linux agent setup
 
@@ -111,7 +129,10 @@ This is a community-compatible relay implementation. It covers:
 - SignalR MessagePack hub negotiation
 - Terminal command/input/resize forwarding
 - Clipboard forwarding
-- File operation forwarding
+- File operation forwarding, including SignalR downloads up to 100 MiB
+  in chunks of 512 KiB
 - System usage and program list reports
 
-If you want, I can also add a tiny reverse-proxy config example for Nginx or Caddy next.
+Sessions and credentials are stored in memory. Restarting or redeploying the
+server clears them, so the desktop agent must reconnect and the phone may need
+to pair again. Multiple server replicas do not share session state.

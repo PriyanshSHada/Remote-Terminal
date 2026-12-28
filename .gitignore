@@ -18,3 +18,11 @@ render-backend/
 # Android build artifacts
 remote-terminal-rebuild/android/app/build/
 remote-terminal-rebuild/android/.gradle/
+screen-control-work/android-client/android/app/build/
+screen-control-work/android-client/android/.gradle/
+screen-control-work/android-client/dist/
+screen-control-work/android-client/public/
+screen-control-work/android-client/node_modules/
+
+# Desktop build artifacts
+screen-control-work/desktop/agent-unpacked/

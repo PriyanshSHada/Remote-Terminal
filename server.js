@@ -22,36 +22,7 @@ const express = require("express");
 const cors = require("cors");
 const { URL } = require("url");
 const { WebSocketServer } = require("ws");
-const { v4: uuidv4 } = require("uuid");
 const { MessagePackHubProtocol } = require("@microsoft/signalr-protocol-msgpack");
-
-// Diagnostic process handlers to surface crashes in container logs
-process.on("uncaughtException", (err) => {
-  try {
-    console.error("uncaughtException:", err && (err.stack || err));
-  } catch (e) {
-    console.error("uncaughtException (unable to stringify):", e);
-  }
-  // do not exit immediately; allow platform to collect logs
-});
-
-process.on("unhandledRejection", (reason) => {
-  try {
-    console.error("unhandledRejection:", reason && (reason.stack || reason));
-  } catch (e) {
-    console.error("unhandledRejection (unable to stringify):", e);
-  }
-});
-
-process.on("SIGTERM", () => {
-  console.error("Received SIGTERM - exiting");
-  process.exit(0);
-});
-
-process.on("SIGINT", () => {
-  console.error("Received SIGINT - exiting");
-  process.exit(0);
-});
 
 // ==================== CONFIG ====================
 const USE_HTTPS = process.env.HTTPS === "true";
@@ -73,19 +44,18 @@ const RECORD_SEPARATOR = String.fromCharCode(0x1e);
 
 // ==================== STATE ====================
 const sessions = new Map(); // sessionId -> Session
+const pairingCodes = new Map(); // pairingCode -> Session
 const agents = new Map(); // agentId -> Agent
 const agentTokens = new Map(); // token -> { agentId, expiresAt }
 const mobileTokens = new Map(); // token -> { sessionId, expiresAt }
-const negotiatedConnections = new Map(); // connectionId -> { hubPath, expiresAt }
 const activeConnections = new Map(); // ws -> Connection
-const pendingRelays = new Map(); // forwardedInvocationId -> { sourceWs, sourceInvocationId }
 
 // ==================== MODELS ====================
 class Session {
   constructor(sessionId) {
     const now = nowIso();
     this.sessionId = sessionId;
-    this.pairingCode = generatePairingCode();
+    this.pairingCode = generatePairingCode(pairingCodes);
     const token = generateToken();
     this.pairingToken = token;
     this.qrPairingToken = token;
@@ -115,7 +85,6 @@ class Agent {
     this.agentId = agentId;
     this.deviceKey = deviceKey;
     this.credential = credential;
-    this.sessions = new Set();
   }
 }
 
@@ -124,12 +93,17 @@ function nowIso() {
   return new Date().toISOString();
 }
 
-function generatePairingCode() {
-  return Math.random().toString(36).slice(2, 8).toUpperCase();
+function generatePairingCode(existing, randomInt = crypto.randomInt) {
+  const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+  let code;
+  do {
+    code = Array.from({ length: 6 }, () => alphabet[randomInt(alphabet.length)]).join("");
+  } while (existing.has(code));
+  return code;
 }
 
 function generateSessionId() {
-  return String(Math.floor(100000000 + Math.random() * 900000000));
+  return String(crypto.randomInt(100000000, 1000000000));
 }
 
 function generateToken() {
@@ -172,8 +146,8 @@ function getPublicUrl(req) {
   if (PUBLIC_SERVER_URL) return PUBLIC_SERVER_URL;
   // Proxies may append a comma-separated forwarding chain.  The first value
   // is the public-facing request scheme/host.
-  const forwardedProto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim();
-  const forwardedHost = String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
+  const forwardedProto = TRUST_PROXY && String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim();
+  const forwardedHost = TRUST_PROXY && String(req.headers["x-forwarded-host"] || "").split(",")[0].trim();
   const protocol = forwardedProto || (USE_HTTPS ? "https" : "http");
   const host = forwardedHost || req.headers.host || `${HOST}:${PORT}`;
   return `${protocol}://${host}`.replace(/\/+$/, "");
@@ -234,130 +208,89 @@ function findSession(idOrCode) {
   const raw = String(idOrCode).trim();
   if (sessions.has(raw)) return sessions.get(raw);
 
-  const digits = raw.replace(/\D/g, "");
-  if (digits.length >= 6) {
-    for (const s of sessions.values()) {
-      const sDigits = String(s.sessionId).replace(/\D/g, "");
-      if (sDigits === digits || sDigits.slice(0, 9) === digits.slice(0, 9)) {
-        return s;
-      }
-    }
-  }
-
-  const upper = raw.toUpperCase();
-  for (const s of sessions.values()) {
-    if (String(s.pairingCode || "").toUpperCase() === upper) {
-      return s;
-    }
-  }
-
-  return null;
+  // Accept the grouped ID displayed by the desktop, never an ID prefix.
+  const digits = raw.replace(/[\s-]/g, "");
+  if (/^\d{9}$/.test(digits)) return sessions.get(digits);
+  return pairingCodes.get(raw.toUpperCase());
 }
 
-function getOrCreateSession(sessionId) {
-  const existing = findSession(sessionId);
-  if (existing) return existing;
-  const created = new Session(sessionId);
-  sessions.set(sessionId, created);
-  return created;
+function isSessionOpen(session) {
+  return session.status !== "closed" && session.status !== "expired";
 }
 
 function refreshSessionState(session) {
-  const hasAgent = Boolean(session.hubs.agentHub.agent || session.hubs.terminalHub.agent || session.hubs.clipboardHub.agent || session.hubs.filesHub.agent);
-  const hasMobile = Boolean(session.hubs.terminalHub.mobile || session.hubs.clipboardHub.mobile || session.hubs.filesHub.mobile);
+  const hasAgent = Boolean(session.hubs.agentHub.agent || session.hubs.terminalHub.agent);
+  // Auxiliary sockets can outlive the phone's terminal when it leaves.
+  const hasMobile = Boolean(session.hubs.terminalHub.mobile);
   session.agentConnected = hasAgent;
   session.mobileConnected = hasMobile;
-  if (!hasAgent && !hasMobile && session.status !== "closed" && session.status !== "expired") {
+  // Closing a session must be permanent even while its hubs are cleared one
+  // at a time; otherwise a remaining connection can reactivate the session.
+  if (!isSessionOpen(session)) {
+    session.lastActiveAt = nowIso();
+    return;
+  }
+  if (!hasAgent && !hasMobile) {
     session.status = "pending";
-  } else if (hasAgent && hasMobile) {
+  } else if (session.hubs.terminalHub.agent && hasMobile) {
     session.status = "active";
-  } else if (hasAgent) {
-    session.status = "agent-connected";
   } else if (hasMobile) {
     session.status = "scanned";
+  } else {
+    session.status = "agent-connected";
   }
   session.lastActiveAt = nowIso();
 }
 
-function setHubConnection(session, hubPath, role, conn) {
-  // Remove / prefix if present for hub lookup
-  const hubKey = hubPath.startsWith("/") ? hubPath.slice(1) : hubPath;
-  if (!session || !session.hubs[hubKey]) return;
-  const hub = session.hubs[hubKey];
-  hub[role] = conn;
+// A reconnect can finish before the old socket closes. Only the current
+// owner of a channel may change its presence or forward messages.
+function setHubConnection(session, conn) {
+  const hub = session.hubs[conn.hubPath.slice(1)];
+  if (hub[conn.role] === conn) return;
+  if (conn.boundHubPath) detachChannel(conn);
+  const previous = hub[conn.role];
+  if (previous) {
+    previous.boundHubPath = null;
+    previous.replaced = true;
+    finishActivation(previous, "Connection replaced");
+    sendClose(previous.ws, "Connection replaced");
+    previous.ws.close();
+  }
+  hub[conn.role] = conn;
   conn.sessionId = session.sessionId;
-  conn.boundHubPath = hubPath;
-  conn.role = role;
-  if (process.env.DEBUG_PEER_LOOKUP === "1") {
-    console.log(`setHubConnection: hubPath=${hubPath}, hubKey=${hubKey}, role=${role}, conn=${connectionLabel(conn)}`);
-  }
+  conn.boundHubPath = conn.hubPath;
   refreshSessionState(session);
 }
 
-function clearHubConnection(session, hubPath, role, conn) {
-  // A connection may close before its first bind invocation.
-  if (!session || typeof hubPath !== "string") return;
-  // Remove / prefix if present for hub lookup
-  const hubKey = hubPath.startsWith("/") ? hubPath.slice(1) : hubPath;
-  if (!session.hubs[hubKey]) return;
-  const hub = session.hubs[hubKey];
-  if (hub[role] === conn) hub[role] = null;
+function detachChannel(conn, keepShellsAlive = false) {
+  const session = sessions.get(conn.sessionId);
+  if (!session || !conn.boundHubPath) return;
+  const hub = session.hubs[conn.boundHubPath.slice(1)];
+  if (hub[conn.role] !== conn) return;
+  hub[conn.role] = null;
+  conn.boundHubPath = null;
+  finishActivation(conn, "Connection closed");
   refreshSessionState(session);
+  if (conn.hubPath !== "/terminalHub") return;
+  if (conn.role === "mobile") notifyMobilePresence(session, false, keepShellsAlive);
+  else notifySessionDisconnected(session);
 }
 
-function getPeerConnection(session, hubPath, role) {
-  if (!session) {
-    if (process.env.DEBUG_PEER_LOOKUP === "1") console.log(`getPeerConnection: session is null`);
-    return null;
-  }
-  const peerRole = role === "agent" ? "mobile" : "agent";
-  
-  // Remove / prefix if present for hub lookup
-  const hubKey = hubPath.startsWith("/") ? hubPath.slice(1) : hubPath;
-  
-  if (process.env.DEBUG_PEER_LOOKUP === "1") {
-    console.log(`getPeerConnection: hubPath=${hubPath}, hubKey=${hubKey}, role=${role}, peerRole=${peerRole}`);
-    console.log(`  session.hubs keys: ${Object.keys(session.hubs).join(", ")}`);
-    console.log(`  session.hubs.agentHub.agent: ${session.hubs.agentHub.agent ? connectionLabel(session.hubs.agentHub.agent) : "null"}`);
-    console.log(`  session.hubs.terminalHub: agent=${session.hubs.terminalHub.agent ? connectionLabel(session.hubs.terminalHub.agent) : "null"}, mobile=${session.hubs.terminalHub.mobile ? connectionLabel(session.hubs.terminalHub.mobile) : "null"}`);
-    console.log(`  session.hubs.clipboardHub: agent=${session.hubs.clipboardHub.agent ? connectionLabel(session.hubs.clipboardHub.agent) : "null"}, mobile=${session.hubs.clipboardHub.mobile ? connectionLabel(session.hubs.clipboardHub.mobile) : "null"}`);
-    console.log(`  session.hubs.filesHub: agent=${session.hubs.filesHub.agent ? connectionLabel(session.hubs.filesHub.agent) : "null"}, mobile=${session.hubs.filesHub.mobile ? connectionLabel(session.hubs.filesHub.mobile) : "null"}`);
-  }
-  
-  // Check the same hub first (most common case)
-  if (session.hubs[hubKey]) {
-    const sameHubPeer = session.hubs[hubKey][peerRole];
-    if (sameHubPeer) {
-      if (process.env.DEBUG_PEER_LOOKUP === "1") console.log(`  -> Found in same hub: ${connectionLabel(sameHubPeer)}`);
-      return sameHubPeer;
-    }
-    if (process.env.DEBUG_PEER_LOOKUP === "1") console.log(`  -> No peer in same hub: ${hubKey}.${peerRole} is ${sameHubPeer ? 'connection' : 'null'}`);
-  } else {
-    if (process.env.DEBUG_PEER_LOOKUP === "1") console.log(`  -> Hub not found: ${hubKey}`);
-  }
-  
-  // If not found in same hub, check all other hubs for the peer
-  // This handles cases where mobile connects via clipboardHub/filesHub
-  // but relay is happening through terminalHub
-  const allHubs = ["terminalHub", "clipboardHub", "filesHub", "agentHub"];
-  for (const h of allHubs) {
-    if (h !== hubKey && session.hubs[h] && session.hubs[h][peerRole]) {
-      if (process.env.DEBUG_PEER_LOOKUP === "1") console.log(`  -> Found in hub ${h}: ${connectionLabel(session.hubs[h][peerRole])}`);
-      return session.hubs[h][peerRole];
-    }
-    if (process.env.DEBUG_PEER_LOOKUP === "1") {
-      const exists = session.hubs[h] ? "exists" : "missing";
-      const peer = session.hubs[h] ? session.hubs[h][peerRole] : null;
-      console.log(`  -> Skipping hub ${h} (${exists}): ${peerRole}=${peer ? 'connection' : 'null'}`);
+function closeSession(session) {
+  session.status = "closed";
+  notifySessionDisconnected(session);
+  for (const hub of Object.values(session.hubs)) {
+    for (const [role, conn] of Object.entries(hub)) {
+      if (!conn) continue;
+      finishActivation(conn, "Session closed");
+      conn.boundHubPath = null;
+      hub[role] = null;
     }
   }
-  
-  if (process.env.DEBUG_PEER_LOOKUP === "1") console.log(`  -> No peer found`);
-  return null;
-}
-
-function connectionLabel(conn) {
-  return `${conn.hubPath}:${conn.role}:${conn.connectionId}`;
+  for (const [token, record] of mobileTokens) {
+    if (record.sessionId === session.sessionId) mobileTokens.delete(token);
+  }
+  refreshSessionState(session);
 }
 
 function encodeMessage(message) {
@@ -371,20 +304,15 @@ function sendMessage(ws, message) {
 }
 
 function sendCompletion(ws, invocationId, result, error) {
+  if (invocationId == null) return;
   const completion = { type: 3, invocationId };
   if (error !== undefined && error !== null) completion.error = String(error);
   else if (result !== undefined) completion.result = result;
   sendMessage(ws, completion);
 }
 
-function sendInvocation(ws, target, args = [], invocationId) {
-  const message = {
-    type: 1,
-    target,
-    arguments: Array.isArray(args) ? args : [args]
-  };
-  if (invocationId !== undefined && invocationId !== null) message.invocationId = String(invocationId);
-  sendMessage(ws, message);
+function sendInvocation(ws, target, args) {
+  sendMessage(ws, { type: 1, target, arguments: args });
 }
 
 function sendClose(ws, error, allowReconnect = false) {
@@ -394,36 +322,9 @@ function sendClose(ws, error, allowReconnect = false) {
   sendMessage(ws, message);
 }
 
-function allocInvocationId() {
-  return `${Date.now()}-${++allocInvocationId.seed}`;
-}
-allocInvocationId.seed = 0;
-
 function extractSessionIdFromMessage(conn, msg) {
-  if (msg?.arguments && msg.arguments.length > 0 && typeof msg.arguments[0] === "string") {
-    if (process.env.DEBUG_PEER_LOOKUP === "1") {
-      console.log(`extractSessionIdFromMessage: got sessionId=${msg.arguments[0]} from message arguments`);
-    }
-    return msg.arguments[0];
-  }
-  if (process.env.DEBUG_PEER_LOOKUP === "1") {
-    console.log(`extractSessionIdFromMessage: using conn.sessionId=${conn.sessionId}`);
-  }
-  // If conn.sessionId is null but conn.agentId is set, try to find a session from the agent's sessions
-  if (!conn.sessionId && conn.agentId) {
-    const agent = agents.get(conn.agentId);
-    if (agent && agent.sessions.size > 0) {
-      const sessionId = Array.from(agent.sessions)[0];
-      if (process.env.DEBUG_PEER_LOOKUP === "1") {
-        console.log(`extractSessionIdFromMessage: agent ${conn.agentId} has sessions, using first: ${sessionId}`);
-      }
-      return sessionId;
-    }
-    if (process.env.DEBUG_PEER_LOOKUP === "1") {
-      console.log(`extractSessionIdFromMessage: agent ${conn.agentId} has no sessions`);
-    }
-  }
-  return conn.sessionId || null;
+  const id = msg.arguments?.[0];
+  return typeof id === "string" ? id : conn.sessionId;
 }
 
 function decodeWsMessage(data) {
@@ -472,7 +373,7 @@ function negotiatePayload(connectionId) {
   };
 }
 
-function connectionInfoFromToken(req, hubPath) {
+function connectionInfoFromToken(req) {
   const token = getRequestToken(req);
   if (!token) return { kind: "anonymous", token: null, sessionId: null };
   const agentRecord = agentTokens.get(token);
@@ -484,24 +385,6 @@ function connectionInfoFromToken(req, hubPath) {
     return { kind: "mobile", token, sessionId: mobileRecord.sessionId };
   }
   return { kind: "invalid", token, sessionId: null };
-}
-
-function hubPathFromUrl(urlString) {
-  try {
-    const url = new URL(urlString, "http://localhost");
-    const path = url.pathname.replace(/\/+$/, "");
-    if (path === "/agentHub") return "/agentHub";
-    if (path === "/terminalHub") return "/terminalHub";
-    if (path === "/clipboardHub") return "/clipboardHub";
-    if (path === "/filesHub") return "/filesHub";
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-function isRelayHub(hubPath) {
-  return hubPath === "/terminalHub" || hubPath === "/clipboardHub" || hubPath === "/filesHub";
 }
 
 function sessionView(session, baseUrl) {
@@ -540,33 +423,37 @@ function authSessionFromRequest(req, sessionId) {
 }
 
 function notifySessionActivated(session) {
-  const agentConn = session.hubs.terminalHub.agent || session.hubs.agentHub.agent;
-  if (agentConn && session.mobileConnected) {
-    sendInvocation(agentConn.ws, "SessionActivated", [session.sessionId, session.mobileDeviceName, session.mobilePlatform]);
+  const agent = session.hubs.agentHub.agent;
+  if (agent && session.hubs.terminalHub.mobile) {
+    sendInvocation(agent.ws, "SessionActivated", [session.sessionId, session.mobileDeviceName, session.mobileClientIp]);
   }
 }
 
-function notifyAgentConnected(session) {
-  // Check all mobile hubs (terminal, clipboard, files)
-  const mobileConn = session.hubs.terminalHub.mobile || 
-                     session.hubs.clipboardHub.mobile || 
-                     session.hubs.filesHub.mobile;
-  if (mobileConn && session.agentConnected) {
-    sendInvocation(mobileConn.ws, "AgentConnected", [session.hostname, session.os]);
-  }
-}
-
-function notifyMobilePresence(session, present) {
-  const agentConn = session.hubs.terminalHub.agent || session.hubs.agentHub.agent;
-  if (agentConn) {
-    sendInvocation(agentConn.ws, "MobilePresenceChanged", [
-      session.sessionId,
-      present,
-      session.mobileDeviceName,
-      session.mobilePlatform,
-      false
+function notifyMobilePresence(session, present, keepShellsAlive = false) {
+  const agent = session.hubs.agentHub.agent;
+  if (agent) {
+    sendInvocation(agent.ws, "MobilePresenceChanged", [
+      session.sessionId, present, session.mobileDeviceName, session.mobileClientIp, keepShellsAlive
     ]);
   }
+}
+
+// The phone sends input as soon as ActivateSession completes. The desktop
+// opens its terminal socket asynchronously after receiving SessionActivated.
+function finishActivation(conn, error) {
+  const pending = conn.activation;
+  if (!pending) return;
+  clearTimeout(pending.timer);
+  conn.activation = null;
+  sendCompletion(conn.ws, pending.id, error ? undefined : null, error);
+}
+
+function terminalReady(session) {
+  const { agent, mobile } = session.hubs.terminalHub;
+  if (!mobile || agent?.ws.readyState !== 1) return false;
+  sendInvocation(mobile.ws, "AgentConnected", [session.hostname, session.os]);
+  finishActivation(mobile);
+  return true;
 }
 
 function notifySessionDisconnected(session) {
@@ -576,86 +463,63 @@ function notifySessionDisconnected(session) {
   }
 }
 
-function relayInvocation(sourceConn, message, session, hubPath) {
-  // DEBUG: Log when relay invocation is called
-  if (process.env.DEBUG_PEER_LOOKUP === "1") {
-    console.log(`relayInvocation: hubPath=${hubPath}, sourceRole=${sourceConn.role}, source=${connectionLabel(sourceConn)}`);
-    console.log(`  sourceConn.hubPath=${sourceConn.hubPath}, sourceConn.boundHubPath=${sourceConn.boundHubPath}`);
-    console.log(`  session.sessionId=${session?.sessionId}, session.status=${session?.status}`);
-    console.log(`  session.mobileConnected=${session?.mobileConnected}, session.agentConnected=${session?.agentConnected}`);
-  }
-  // Hub methods and client callbacks have different names and signatures in
-  // the Remote Terminal protocol. Never send a terminal request to agentHub:
-  // that connection does not implement terminal, file, or clipboard methods.
-  const hub = session.hubs[hubPath.slice(1)];
-  const peerConn = hub && hub[sourceConn.role === "mobile" ? "agent" : "mobile"];
-  const invocationId = message.invocationId;
-  const shouldExpectCompletion = invocationId !== undefined && invocationId !== null;
-
-  if (!peerConn) {
-    if (process.env.DEBUG_PEER_LOOKUP === "1") {
-      console.log(`relayInvocation: peerConn is null! session status: mobile=${session.mobileConnected}, agent=${session.agentConnected}`);
-      console.log(`  session.hubs: terminal=${!!session.hubs.terminalHub.mobile || !!session.hubs.terminalHub.agent}, clipboard=${!!session.hubs.clipboardHub.mobile || !!session.hubs.clipboardHub.agent}, files=${!!session.hubs.filesHub.mobile || !!session.hubs.filesHub.agent}, agentHub=${!!session.hubs.agentHub.agent}`);
+// Keep callbacks scoped to the hub on which the actual client listens.
+const relayMethods = {
+  terminalHub: {
+    mobile: {
+      SendCommand: "OnCommand", SendInput: "OnInput", ResizeTerminal: "OnResize",
+      ConfigureWindowsShell: "ConfigureWindowsShell",
+      RequestSystemUsage: "OnRequestSystemUsage", RequestSystemUsageSharing: "OnRequestSystemUsageSharing",
+      RequestTerminalScrollback: "OnRequestTerminalScrollback", RequestTerminalDefaultPath: "OnRequestTerminalDefaultPath",
+      RequestProgramList: "OnListPrograms", RequestStartProgram: "OnStartProgram", RequestStopProgram: "OnStopProgram"
+    },
+    agent: {
+      StreamOutput: "ReceiveOutput", ReportSystemUsage: "ReceiveSystemUsage",
+      ReportSystemUsageSharing: "ReceiveSystemUsageSharing", ReportProgramList: "ProgramListResult",
+      ReportProgramAction: "ProgramActionResult"
     }
-    if (shouldExpectCompletion) {
-      sendCompletion(sourceConn.ws, invocationId, undefined, "Peer is not connected");
+  },
+  filesHub: {
+    mobile: {
+      RequestListDirectory: "OnListDirectory", RequestFileDownload: "OnDownloadFile",
+      BeginFileUpload: "OnBeginFileUpload", UploadFileChunk: "OnUploadFileChunk",
+      RequestCompleteFileUpload: "OnCompleteFileUpload", RequestDeleteRemoteFiles: "OnDeleteRemoteFiles"
+    },
+    agent: {
+      ReportDirectoryListing: "DirectoryListResult", ReportFileOperationResult: "FileOperationResult",
+      StreamFileChunk: "ReceiveFileChunk"
     }
-    return;
+  },
+  clipboardHub: {
+    mobile: { SendMobileClipboard: "MobileClipboard", RequestDesktopClipboard: "OnRequestDesktopClipboard" },
+    agent: { SendDesktopClipboard: "DesktopClipboard" }
+  }
+};
+
+const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
+const DOWNLOAD_CHUNK_BYTES = 512 * 1024;
+
+function relayInvocation(conn, message, session, hubPath) {
+  const key = hubPath.slice(1);
+  const { invocationId, target: method, arguments: args } = message;
+  const target = relayMethods[key][conn.role][method];
+  if (typeof target !== "string") {
+    return sendCompletion(conn.ws, invocationId, undefined, `Unknown hub method '${method}'`);
+  }
+  const peer = session.hubs[key][conn.role === "mobile" ? "agent" : "mobile"];
+  if (peer?.ws.readyState !== 1) {
+    return sendCompletion(conn.ws, invocationId, undefined, "Peer is not connected");
   }
 
-  const mobileMethods = {
-    SendCommand: "OnCommand", SendInput: "OnInput", ResizeTerminal: "OnResize",
-    ConfigureWindowsShell: "ConfigureWindowsShell",
-    RequestSystemUsage: "OnRequestSystemUsage", RequestSystemUsageSharing: "OnRequestSystemUsageSharing",
-    RequestTerminalScrollback: "OnRequestTerminalScrollback", RequestTerminalDefaultPath: "OnRequestTerminalDefaultPath",
-    RequestProgramList: "OnListPrograms", RequestStartProgram: "OnStartProgram", RequestStopProgram: "OnStopProgram",
-    RequestListDirectory: "OnListDirectory", RequestFileDownload: "OnDownloadFile",
-    BeginFileUpload: "OnBeginFileUpload", UploadFileChunk: "OnUploadFileChunk",
-    RequestCompleteFileUpload: "OnCompleteFileUpload", RequestDeleteRemoteFiles: "OnDeleteRemoteFiles",
-    SendMobileClipboard: "MobileClipboard", RequestDesktopClipboard: "OnRequestDesktopClipboard"
-  };
-  const agentMethods = {
-    StreamOutput: "ReceiveOutput", ReportSystemUsage: "ReceiveSystemUsage",
-    ReportSystemUsageSharing: "ReceiveSystemUsageSharing", ReportProgramList: "ProgramListResult",
-    ReportProgramAction: "ProgramActionResult", ReportDirectoryListing: "DirectoryListResult",
-    ReportFileOperationResult: "FileOperationResult", SendDesktopClipboard: "DesktopClipboard"
-  };
-  const target = (sourceConn.role === "mobile" ? mobileMethods : agentMethods)[message.target];
-  if (!target) {
-    if (shouldExpectCompletion) sendCompletion(sourceConn.ws, invocationId, undefined, `Unknown hub method '${message.target}'`);
-    return;
+  // The Android clipboard validates the session ID. Other Android callbacks
+  // expect just the payload. The agent expects the ID on every callback.
+  let payload = conn.role === "agent" && key !== "clipboardHub" ? args.slice(1) : args;
+  if (method === "RequestFileDownload") {
+    // The desktop allocates its read buffer using these server-supplied limits.
+    payload = [session.sessionId, args[1], args[2], MAX_DOWNLOAD_BYTES, DOWNLOAD_CHUNK_BYTES];
   }
-  const args = message.arguments || [];
-  // Desktop callbacks expect the session ID; phone callbacks already belong
-  // to a session and expect only the remaining values.
-  sendInvocation(peerConn.ws, target, sourceConn.role === "agent" ? args.slice(1) : args);
-  if (shouldExpectCompletion) sendCompletion(sourceConn.ws, invocationId, null);
-}
-
-function handleRelayCompletion(message, sourceConn) {
-  const pending = pendingRelays.get(message.invocationId);
-  if (!pending) return false;
-  pendingRelays.delete(message.invocationId);
-  const sourceConnection = activeConnections.get(pending.sourceWs);
-  if (sourceConnection?.pendingRelayIds) {
-    sourceConnection.pendingRelayIds.delete(message.invocationId);
-  }
-  const completion = { type: 3, invocationId: pending.sourceInvocationId };
-  if (message.error !== undefined && message.error !== null) completion.error = message.error;
-  else if (message.result !== undefined) completion.result = message.result;
-  sendMessage(pending.sourceWs, completion);
-  return true;
-}
-
-function setSessionFromMessage(session, conn, hubPath, role, message) {
-  if (session) {
-    setHubConnection(session, hubPath, role, conn);
-    session.lastActiveAt = nowIso();
-    if (role === "mobile") {
-      session.mobileClientIp = conn.remoteAddress;
-    }
-  }
-  return session;
+  sendInvocation(peer.ws, target, payload);
+  sendCompletion(conn.ws, invocationId, null);
 }
 
 function handleAgentHubInvocation(conn, message) {
@@ -663,65 +527,45 @@ function handleAgentHubInvocation(conn, message) {
   const invocationId = message.invocationId;
   const sessionId = extractSessionIdFromMessage(conn, message);
   const session = sessionId ? sessions.get(sessionId) : null;
-  if (!session || session.agentId !== conn.agentId || session.status === "closed") {
-    if (invocationId != null) sendCompletion(conn.ws, invocationId, undefined, "Unauthorized session");
+  if (!session || session.agentId !== conn.agentId || !isSessionOpen(session)) {
+    sendCompletion(conn.ws, invocationId, undefined, "Unauthorized session");
     return;
-  }
-  if (session) {
-    setHubConnection(session, "/agentHub", "agent", conn);
   }
 
   switch (method) {
     case "RegisterAgent": {
-      const [sid, hostname, platform, joinPassword] = message.arguments || [];
-      const regSession = session;
-      const suppliedJoinPassword = typeof joinPassword === "string" ? joinPassword.trim() : "";
-      if (suppliedJoinPassword) {
-        regSession.joinPasswordHash = hashText(suppliedJoinPassword);
-      } else if (joinPassword === "") {
-        regSession.joinPasswordHash = null;
-      }
-      if (!verifyPassword(regSession, suppliedJoinPassword)) {
-        sendCompletion(conn.ws, invocationId, undefined, "Invalid join password");
-        return;
-      }
-
-      regSession.hostname = hostname || regSession.hostname || null;
-      regSession.os = platform || regSession.os || null;
-      regSession.agentId = conn.agentId || regSession.agentId;
-      setHubConnection(regSession, "/agentHub", "agent", conn);
-      const agent = conn.agentId ? agents.get(conn.agentId) : null;
-      if (agent) agent.sessions.add(regSession.sessionId);
-      refreshSessionState(regSession);
+      const [, hostname, platform, joinPassword] = message.arguments || [];
+      const password = typeof joinPassword === "string" ? joinPassword.trim() : "";
+      if (password) session.joinPasswordHash = hashText(password);
+      else if (joinPassword === "") session.joinPasswordHash = JOIN_PASSWORD ? hashText(JOIN_PASSWORD) : null;
+      session.hostname = hostname || session.hostname;
+      session.os = platform || session.os;
+      setHubConnection(session, conn);
       sendCompletion(conn.ws, invocationId, {
-        pairingCode: regSession.pairingCode,
-        pairingToken: regSession.pairingToken,
-        qrPairingToken: regSession.qrPairingToken,
-        sessionId: regSession.sessionId
+        pairingCode: session.pairingCode,
+        pairingToken: session.pairingToken,
+        qrPairingToken: session.qrPairingToken,
+        sessionId: session.sessionId
       });
-      notifyAgentConnected(regSession);
+      if (session.hubs.terminalHub.mobile?.activation) notifySessionActivated(session);
       return;
     }
 
     case "HeartbeatAgent": {
-      if (session) {
-        session.lastAgentHeartbeatAt = nowIso();
-        refreshSessionState(session);
+      // An automatically reconnected agent may resume with a heartbeat.
+      if (!session.hubs.agentHub.agent) {
+        setHubConnection(session, conn);
+        if (session.hubs.terminalHub.mobile?.activation) notifySessionActivated(session);
       }
+      session.lastAgentHeartbeatAt = nowIso();
+      refreshSessionState(session);
       sendCompletion(conn.ws, invocationId, null);
       return;
     }
 
     case "DisconnectSession":
     case "LeaveSession": {
-      if (session) {
-        session.status = "closed";
-        clearHubConnection(session, "/agentHub", "agent", conn);
-        clearHubConnection(session, "/terminalHub", "agent", conn);
-        clearHubConnection(session, "/clipboardHub", "agent", conn);
-        clearHubConnection(session, "/filesHub", "agent", conn);
-        notifySessionDisconnected(session);
-      }
+      closeSession(session);
       sendCompletion(conn.ws, invocationId, null);
       return;
     }
@@ -757,91 +601,76 @@ function handleRelayHubInvocation(conn, message, hubPath) {
     return;
   }
 
-  if (session.status === "closed" || (conn.role === "mobile"
+  if (!isSessionOpen(session) || (conn.role === "mobile"
     ? mobileTokens.get(conn.token)?.sessionId !== session.sessionId
     : session.agentId !== conn.agentId)) {
-    completeLocally("Unauthorized session");
+    return completeLocally("Unauthorized session");
+  }
+
+  const hub = session.hubs[hubPath.slice(1)];
+  const terminal = hubPath === "/terminalHub";
+  if (method === "BindAgentChannel") {
+    if (conn.role !== "agent") return completeLocally("Only the agent can bind this channel");
+    const changed = hub.agent !== conn;
+    setHubConnection(session, conn);
+    completeLocally();
+    if (terminal && changed) terminalReady(session);
     return;
   }
 
-  setHubConnection(session, hubPath, conn.role, conn);
+  if (method === "ActivateSession" || method === "BindMobileChannel") {
+    if (conn.role !== "mobile") return completeLocally("Only the mobile client can activate this session");
+    if (!terminal && method === "ActivateSession") return completeLocally("Activate on the terminal channel");
+    if (conn.activation) return completeLocally("Activation already in progress");
+    const changed = hub.mobile !== conn;
+    setHubConnection(session, conn);
+    if (!terminal) return completeLocally();
 
-  if (process.env.DEBUG_PEER_LOOKUP === "1") {
-    console.log(`handleRelayHubInvocation: method=${method}, hubPath=${hubPath}, role=${conn.role}, sessionId=${sessionId}`);
-    console.log(`  session.hubs before relay: terminal=${!!session.hubs.terminalHub.mobile || !!session.hubs.terminalHub.agent}, clipboard=${!!session.hubs.clipboardHub.mobile || !!session.hubs.clipboardHub.agent}, files=${!!session.hubs.filesHub.mobile || !!session.hubs.filesHub.agent}, agentHub=${!!session.hubs.agentHub.agent}`);
-  }
-
-  if (conn.role === "mobile") {
-    session.mobileDeviceName = session.mobileDeviceName || null;
-    session.mobilePlatform = session.mobilePlatform || null;
+    session.mobileDeviceName = message.arguments?.[1] ?? session.mobileDeviceName;
+    session.mobileClientIp ||= conn.remoteAddress;
     session.lastMobileHeartbeatAt = nowIso();
+    if (changed || !hub.agent) notifySessionActivated(session);
+    if (changed) notifyMobilePresence(session, true);
+    if (terminalReady(session) || invocationId == null) return completeLocally();
+
+    // Stay below the Android client's 25 second activation timeout.
+    conn.activation = {
+      id: invocationId,
+      timer: setTimeout(() => {
+        finishActivation(conn, "Desktop terminal did not connect. Check the agent and reconnect.");
+        detachChannel(conn);
+      }, 15000)
+    };
+    return;
   }
+
+  if (hub[conn.role] !== conn) return completeLocally("Channel is not bound");
+  session.lastActiveAt = nowIso();
+  if (conn.role === "mobile") session.lastMobileHeartbeatAt = session.lastActiveAt;
 
   switch (method) {
-    case "BindAgentChannel": {
-      if (conn.role !== "agent") {
-        completeLocally("Only the agent can bind this channel");
-        return;
-      }
-      refreshSessionState(session);
-      notifyAgentConnected(session);
-      completeLocally();
-      return;
-    }
-
-    case "ActivateSession":
-    case "BindMobileChannel": {
-      if (conn.role !== "mobile") {
-        completeLocally("Only the mobile client can activate this session");
-        return;
-      }
-      session.mobileDeviceName = message.arguments?.[1] ?? session.mobileDeviceName;
-      session.mobilePlatform = message.arguments?.[2] ?? session.mobilePlatform;
-      session.mobileClientIp = conn.remoteAddress;
-      refreshSessionState(session);
-      notifySessionActivated(session);
-      notifyAgentConnected(session);
-      notifyMobilePresence(session, true);
-      completeLocally();
-      return;
-    }
-
-    case "HeartbeatMobile": {
-      if (conn.role !== "mobile") {
-        completeLocally("Only the mobile client can send this heartbeat");
-        return;
-      }
-      session.lastMobileHeartbeatAt = nowIso();
-      refreshSessionState(session);
-      completeLocally();
-      return;
-    }
-
+    case "HeartbeatMobile":
+      return completeLocally(conn.role === "mobile" ? undefined : "Only the mobile client can send this heartbeat");
     case "DisconnectSession":
-    case "LeaveSession": {
-      if (conn.role === "mobile") {
-        clearHubConnection(session, hubPath, "mobile", conn);
-        notifyMobilePresence(session, false);
+    case "LeaveSession":
+      if (terminal && conn.role === "mobile") {
+        for (const channel of [session.hubs.clipboardHub, session.hubs.filesHub]) {
+          if (channel.mobile) detachChannel(channel.mobile);
+        }
       }
-      if (conn.role === "agent") {
-        clearHubConnection(session, hubPath, "agent", conn);
-        notifySessionDisconnected(session);
-      }
-      refreshSessionState(session);
-      completeLocally();
-      return;
-    }
-
+      detachChannel(conn, method === "LeaveSession" && message.arguments?.[1] === true);
+      return completeLocally();
     case "ReportShellCommandRunning": {
-      session.lastActiveAt = nowIso();
-      completeLocally();
-      return;
+      const agent = session.hubs.agentHub.agent;
+      if (!terminal || conn.role !== "mobile" || typeof message.arguments?.[1] !== "boolean") {
+        return completeLocally("Invalid shell status");
+      }
+      if (agent) sendInvocation(agent.ws, "ShellCommandRunningChanged", [sessionId, message.arguments[1]]);
+      return completeLocally();
     }
-
-    default:
-      break;
   }
 
+  if (message.arguments?.[0] !== session.sessionId) return completeLocally("Session ID required");
   relayInvocation(conn, message, session, hubPath);
 }
 
@@ -849,18 +678,14 @@ function handleInvocation(conn, message) {
   if (conn.hubPath === "/agentHub") {
     return handleAgentHubInvocation(conn, message);
   }
-  if (isRelayHub(conn.hubPath)) {
-    return handleRelayHubInvocation(conn, message, conn.hubPath);
-  }
+  return handleRelayHubInvocation(conn, message, conn.hubPath);
 }
 
 function handleHubMessage(conn, message) {
+  if (conn.replaced || conn.ws.readyState !== 1) return;
   switch (message.type) {
     case 1:
       return handleInvocation(conn, message);
-    case 2:
-    case 3:
-      return handleRelayCompletion(message, conn);
     case 6:
       // Client ping. No response needed.
       return;
@@ -877,27 +702,7 @@ function handleHubMessage(conn, message) {
 
 function cleanupConnection(conn) {
   activeConnections.delete(conn.ws);
-  negotiatedConnections.delete(conn.connectionId);
-  if (conn.pendingRelayIds) {
-    for (const forwardedId of conn.pendingRelayIds) {
-      pendingRelays.delete(forwardedId);
-    }
-  }
-
-  if (!conn.sessionId) return;
-  const session = sessions.get(conn.sessionId);
-  if (!session) return;
-
-  clearHubConnection(session, conn.boundHubPath, conn.role, conn);
-
-  if (conn.boundHubPath === "/terminalHub" && conn.role === "agent") {
-    notifySessionDisconnected(session);
-  }
-  if (conn.boundHubPath === "/terminalHub" && conn.role === "mobile") {
-    notifyMobilePresence(session, false);
-  }
-
-  refreshSessionState(session);
+  detachChannel(conn);
 }
 
 // ==================== EXPRESS APP ====================
@@ -935,7 +740,7 @@ app.post("/api/agent/bootstrap", (req, res) => {
     return res.status(400).json({ error: "deviceKey required" });
   }
 
-  const agentId = uuidv4();
+  const agentId = crypto.randomUUID();
   const credential = generateToken();
   const agent = new Agent(agentId, deviceKey, credential);
   agents.set(agentId, agent);
@@ -976,9 +781,9 @@ app.post("/api/session/generate", (req, res) => {
   while (sessions.has(sessionId)) {
     sessionId = generateSessionId();
   }
-  const session = getOrCreateSession(sessionId);
-  const agent = agents.get(agentId);
-  if (agent) agent.sessions.add(sessionId);
+  const session = new Session(sessionId);
+  sessions.set(sessionId, session);
+  pairingCodes.set(session.pairingCode, session);
   session.agentId = agentId;
   session.status = "pending";
   session.lastActiveAt = nowIso();
@@ -1001,18 +806,7 @@ app.delete("/api/session/:sessionId", (req, res) => {
     return res.status(401).json({ error: "Unauthorized" });
   }
 
-  session.status = "closed";
-  session.lastActiveAt = nowIso();
-  notifySessionDisconnected(session);
-  clearHubConnection(session, "/terminalHub", "agent", session.hubs.terminalHub.agent);
-  clearHubConnection(session, "/terminalHub", "mobile", session.hubs.terminalHub.mobile);
-  clearHubConnection(session, "/clipboardHub", "agent", session.hubs.clipboardHub.agent);
-  clearHubConnection(session, "/clipboardHub", "mobile", session.hubs.clipboardHub.mobile);
-  clearHubConnection(session, "/filesHub", "agent", session.hubs.filesHub.agent);
-  clearHubConnection(session, "/filesHub", "mobile", session.hubs.filesHub.mobile);
-  clearHubConnection(session, "/agentHub", "agent", session.hubs.agentHub.agent);
-  refreshSessionState(session);
-
+  closeSession(session);
   return res.json({ ok: true });
 });
 
@@ -1022,7 +816,7 @@ app.get("/api/session/:sessionId/status", (req, res) => {
   if (!session) return res.status(404).json({ error: "Session not found" });
   return res.json({
     ...sessionView(session, getPublicUrl(req)),
-    alive: true
+    alive: isSessionOpen(session)
   });
 });
 
@@ -1036,11 +830,11 @@ app.get("/api/session/:sessionId/alive", (req, res) => {
   const session = findSession(req.params.sessionId);
   if (!session) return res.status(404).json({ error: "Session not found" });
   return res.json({
-    alive: true,
+    alive: isSessionOpen(session),
     isAgentConnected: Boolean(session.agentConnected),
     isMobileConnected: Boolean(session.mobileConnected),
     mobileDeviceInfo: session.mobileDeviceName,
-    mobileClientIp: session.mobileClientIp,
+    mobileClientIp: getAuthAgentId(req) === session.agentId ? session.mobileClientIp : null,
     hostname: session.hostname,
     os: session.os
   });
@@ -1052,9 +846,11 @@ app.post("/api/session/:sessionId/refresh-token", (req, res) => {
   if (!authSessionFromRequest(req, session.sessionId)) {
     return res.status(401).json({ error: "Unauthorized" });
   }
+  if (!isSessionOpen(session)) {
+    return res.status(403).json({ error: "Session is closed" });
+  }
 
   const token = createMobileToken(session.sessionId);
-  session.sessionToken = token.token;
   session.lastActiveAt = nowIso();
   return res.json({
     sessionId: session.sessionId,
@@ -1068,7 +864,7 @@ app.post("/api/session/:sessionId/refresh-token", (req, res) => {
 
 function handleMobileScan(req, res, session) {
   const { deviceName, platform, joinPassword, qrPairingToken } = req.body || {};
-  if (session.status === "closed" || session.status === "expired") {
+  if (!isSessionOpen(session)) {
     return res.status(403).json({ error: "Session is closed" });
   }
   
@@ -1093,7 +889,6 @@ function handleMobileScan(req, res, session) {
   }
 
   const token = createMobileToken(session.sessionId);
-  session.sessionToken = token.token;
   session.mobileDeviceName = deviceName || session.mobileDeviceName || null;
   session.mobilePlatform = platform || session.mobilePlatform || null;
   session.mobileClientIp = req.ip;
@@ -1136,7 +931,7 @@ app.get("/api/mobile/session/:sessionId", (req, res) => {
   const sessionId = getAuthSessionId(req);
   const session = findSession(req.params.sessionId);
   if (!session) return res.status(404).json({ error: "Session not found" });
-  if (!sessionId || (sessionId !== session.sessionId && sessionId !== req.params.sessionId)) {
+  if (sessionId !== session.sessionId) {
     return res.status(401).json({ error: "Unauthorized" });
   }
   return res.json({
@@ -1148,105 +943,59 @@ app.get("/api/mobile/session/:sessionId", (req, res) => {
   });
 });
 
-for (const hubPath of ["/agentHub", "/terminalHub", "/clipboardHub", "/filesHub"]) {
+const hubPaths = new Set(["/agentHub", "/terminalHub", "/clipboardHub", "/filesHub"]);
+
+function authorizedHubClient(req, hubPath) {
+  const auth = connectionInfoFromToken(req);
+  if (auth.kind === "agent" || (auth.kind === "mobile" && hubPath !== "/agentHub")) return auth;
+  return null;
+}
+
+for (const hubPath of hubPaths) {
   app.post(`${hubPath}/negotiate`, (req, res) => {
-    const tokenInfo = connectionInfoFromToken(req, hubPath);
-    if (process.env.DEBUG_PEER_LOOKUP === "1") {
-      console.log(`Negotiate: hubPath=${hubPath}, tokenKind=${tokenInfo.kind}, sessionId=${tokenInfo.sessionId}`);
-    }
-    if (tokenInfo.kind !== "agent" && tokenInfo.kind !== "mobile") {
-      if (process.env.DEBUG_PEER_LOOKUP === "1") {
-        console.log(`Negotiate rejected: invalid token kind ${tokenInfo.kind}`);
-      }
-      return res.status(401).json({ error: "Unauthorized" });
-    }
-    const connectionId = uuidv4();
-    negotiatedConnections.set(connectionId, {
-      hubPath,
-      expiresAt: Date.now() + 5 * 60 * 1000
-    });
-    if (process.env.DEBUG_PEER_LOOKUP === "1") {
-      console.log(`Negotiate success: connectionId=${connectionId}, hubPath=${hubPath}`);
-    }
-    return res.json(negotiatePayload(connectionId));
+    if (!authorizedHubClient(req, hubPath)) return res.status(401).json({ error: "Unauthorized" });
+    return res.json(negotiatePayload(crypto.randomUUID()));
   });
 }
 
 // ==================== WEBSOCKET / SIGNALR ====================
-function createWebSocketServer() {
-  return new WebSocketServer({ noServer: true, maxPayload: 100 * 1024 * 1024 });
-}
-
-function isHubPath(pathname) {
-  return ["/agentHub", "/terminalHub", "/clipboardHub", "/filesHub"].includes(pathname);
-}
-
 function setupWebSocket(server) {
-  const wss = createWebSocketServer();
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 100 * 1024 * 1024 });
 
   server.on("upgrade", (req, socket, head) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    let url;
+    try {
+      url = new URL(req.url, "http://localhost");
+    } catch {
+      return socket.destroy();
+    }
     const hubPath = url.pathname.replace(/\/+$/, "");
-    if (process.env.DEBUG_PEER_LOOKUP === "1") {
-      console.log(`WebSocket upgrade: hubPath=${hubPath}, isHubPath=${isHubPath(hubPath)}`);
+    if (!hubPaths.has(hubPath)) return socket.destroy();
+    // The agent skips negotiation. Apply the same policy on direct upgrades.
+    if (!corsOriginAllowed(req.headers.origin)) {
+      return socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
     }
-    if (!isHubPath(hubPath)) {
-      if (process.env.DEBUG_PEER_LOOKUP === "1") {
-        console.log(`WebSocket upgrade rejected: hubPath=${hubPath} is not a valid hub path`);
-      }
-      socket.destroy();
-      return;
-    }
-
-    const connectionId = String(url.searchParams.get("id") || uuidv4());
-    if (process.env.DEBUG_PEER_LOOKUP === "1") {
-      console.log(`WebSocket negotiate: connectionId=${connectionId}, hubPath=${hubPath}`);
-    }
-    negotiatedConnections.set(connectionId, {
-      hubPath,
-      expiresAt: Date.now() + 5 * 60 * 1000
-    });
-
+    const tokenInfo = authorizedHubClient(req, hubPath);
+    if (!tokenInfo) return socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+    const connectionId = url.searchParams.get("id") || crypto.randomUUID();
     wss.handleUpgrade(req, socket, head, (ws) => {
-      wss.emit("connection", ws, req, { hubPath, connectionId });
+      wss.emit("connection", ws, req, { hubPath, connectionId, tokenInfo });
     });
   });
 
-  wss.on("connection", (ws, req, upgradeInfo) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-    const hubPath = upgradeInfo?.hubPath || url.pathname.replace(/\/+$/, "");
-    const connectionId = upgradeInfo?.connectionId || String(url.searchParams.get("id") || uuidv4());
-    const tokenInfo = connectionInfoFromToken(req, hubPath);
+  wss.on("connection", (ws, req, { hubPath, connectionId, tokenInfo }) => {
     const conn = {
       ws,
       hubPath,
       connectionId,
-      role: tokenInfo.kind === "mobile" ? "mobile" : "agent",
-      tokenKind: tokenInfo.kind,
+      role: tokenInfo.kind,
       token: tokenInfo.token,
       sessionId: tokenInfo.sessionId || null,
       agentId: tokenInfo.agentId || null,
       boundHubPath: null,
       handshakeDone: false,
-      remoteAddress: req.socket.remoteAddress,
-      pendingRelayIds: new Set()
+      remoteAddress: req.socket.remoteAddress
     };
-
-    // Do not permit a client to bypass SignalR negotiation by opening a hub
-    // directly without its bearer/access_token.  Apart from being unsafe, it
-    // makes an anonymous connection look like an agent and produces confusing
-    // pairing failures.
-    if (tokenInfo.kind !== "agent" && tokenInfo.kind !== "mobile") {
-      sendClose(ws, "Unauthorized");
-      ws.close();
-      return;
-    }
-
-    if (hubPath === "/agentHub" && conn.role !== "agent") {
-      sendClose(ws, "Unauthorized");
-      ws.close();
-      return;
-    }
 
     activeConnections.set(ws, conn);
 
@@ -1300,10 +1049,7 @@ function setupWebSocket(server) {
       }
     });
 
-    ws.on("close", () => {
-      cleanupConnection(conn);
-      activeConnections.delete(ws);
-    });
+    ws.on("close", () => cleanupConnection(conn));
 
     ws.on("error", (error) => {
       console.error("WebSocket error:", error?.message || error);
@@ -1341,12 +1087,15 @@ function startServer() {
   }
 
   setupWebSocket(server);
+  const cleanup = setInterval(cleanupExpiredState, 60 * 60 * 1000);
+  server.on("close", () => clearInterval(cleanup));
 
   server.listen(PORT, HOST, () => {
     const protocol = USE_HTTPS ? "https" : "http";
-    console.log(`Remote Terminal self-hosted server running at ${protocol}://${HOST}:${PORT}`);
-    console.log(`Health check: ${protocol}://${HOST}:${PORT}/health`);
-    console.log(`Hub endpoints: ${protocol}://${HOST}:${PORT}/agentHub, /terminalHub, /clipboardHub, /filesHub`);
+    const base = `${protocol}://${HOST}:${server.address().port}`;
+    console.log(`Remote Terminal self-hosted server running at ${base}`);
+    console.log(`Health check: ${base}/health`);
+    console.log(`Hub endpoints: ${base}/agentHub, /terminalHub, /clipboardHub, /filesHub`);
     if (PUBLIC_SERVER_URL) console.log(`Public server URL: ${PUBLIC_SERVER_URL}`);
     if (AGENT_SECRET) console.log("Agent secret: enabled");
     if (JOIN_PASSWORD) console.log("Join password: enabled");
@@ -1355,7 +1104,7 @@ function startServer() {
   return server;
 }
 
-setInterval(() => {
+function cleanupExpiredState() {
   const now = Date.now();
 
   for (const [token, record] of agentTokens.entries()) {
@@ -1364,14 +1113,13 @@ setInterval(() => {
   for (const [token, record] of mobileTokens.entries()) {
     if (record.expiresAt < now) mobileTokens.delete(token);
   }
-  for (const [connectionId, record] of negotiatedConnections.entries()) {
-    if (record.expiresAt < now) negotiatedConnections.delete(connectionId);
-  }
   for (const [sessionId, session] of sessions.entries()) {
-    if (!session.agentConnected && !session.mobileConnected && now - new Date(session.createdAt).getTime() > 24 * 60 * 60 * 1000) {
+    if (!session.agentConnected && !session.mobileConnected && now - Date.parse(session.lastActiveAt) > 24 * 60 * 60 * 1000) {
+      pairingCodes.delete(session.pairingCode);
       sessions.delete(sessionId);
     }
   }
-}, 60 * 60 * 1000);
+}
 
-startServer();
+if (require.main === module) startServer();
+module.exports = { startServer, generatePairingCode };

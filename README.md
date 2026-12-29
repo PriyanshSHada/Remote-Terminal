@@ -38,7 +38,6 @@ Set environment variables:
 | `SSL_CERT_FILE` | If HTTPS | - | Path to SSL certificate |
 | `PUBLIC_SERVER_URL` | Recommended | auto-detected | Canonical URL returned to app and agent |
 | `AGENT_SECRET` | No | - | Secret required for desktop agent bootstrap |
-| `JOIN_PASSWORD` | No | - | Password required for manual pairing when the desktop has not set its own |
 | `ALLOWED_ORIGINS` | No | `*` | Comma-separated origins for browser HTTP and WebSocket requests |
 | `CORS_ORIGIN` | Legacy | `*` | Backward-compatible CORS setting |
 | `SESSION_TOKEN_LIFETIME_MINUTES` | No | `1440` | Lifetime for mobile session tokens |
@@ -65,7 +64,6 @@ export SSL_KEY_FILE=/path/to/privkey.pem
 export SSL_CERT_FILE=/path/to/fullchain.pem
 export PUBLIC_SERVER_URL=https://your-domain.com
 export AGENT_SECRET=your-strong-secret
-export JOIN_PASSWORD=your-join-password
 node server.js
 ```
 
@@ -108,10 +106,9 @@ Requests without an Origin header still require the usual authentication.
 
 1. Open Remote Terminal mobile app
 2. Set Server URL to `https://your-service.northflank.app`
-3. Scan the QR code from the desktop agent. This is the recommended pairing
-   method because the QR code contains the pairing credential.
-4. A pairing code or session ID alone does not authorize a phone. Use QR
-   pairing with the current Android app.
+3. Scan the QR code from the desktop agent, or enter its pairing code or
+   session ID in the Android app.
+4. Pairing codes and session IDs do not require a password.
 
 The Android app saves the QR pairing credential encrypted with Android
 Keystore so a saved desktop can reconnect after the app restarts. After
@@ -172,7 +169,8 @@ may still require you to press Play.
 
 ### Using the AI agent
 
-1. Pair and connect to the desktop by scanning its QR code.
+1. Pair and connect to the desktop by scanning its QR code or entering its
+   pairing code or session ID.
 2. Open **Settings → AI API**. Choose **OpenAI-compatible** or
    **Anthropic Messages**, then enter the provider's HTTPS base URL, exact
    model ID, and API key. For Bedrock Mantle, use
@@ -196,9 +194,9 @@ and Git metadata paths are blocked from the file tools.
 
 - Always use HTTPS in production
 - Set `AGENT_SECRET` so random agents cannot bootstrap
-- Set `JOIN_PASSWORD` to protect manual pairing when supported by the client.
-  Pairing codes and session IDs alone cannot authorize a phone; keep QR codes
-  private.
+- Pairing is passwordless. Anyone who knows an active session ID or pairing
+  code can pair a phone while that desktop session is open. Keep session IDs,
+  pairing codes, and QR codes private.
 - Keep your SSL certificates up to date
 - Firewall the server so only necessary ports are open
 

@@ -25,15 +25,20 @@ public class RemoteDownloadsPlugin extends Plugin {
     public void saveBase64(PluginCall call) {
         String filename = call.getString("filename");
         String data = call.getString("data");
-        if (filename == null || filename.trim().isEmpty() || data == null || data.isEmpty()) {
+        if (filename == null || filename.trim().isEmpty() || data == null) {
             call.reject("filename and Base64 data are required");
             return;
         }
+        String safeFilename = filename.trim();
+        if (safeFilename.equals(".") || safeFilename.equals("..") || safeFilename.contains("/") || safeFilename.contains("\\")) {
+            call.reject("filename must be a plain file name");
+            return;
+        }
         try {
-            Uri uri = write(filename, Base64.getDecoder().decode(data));
+            Uri uri = write(safeFilename, Base64.getDecoder().decode(data));
             JSObject result = new JSObject();
             result.put("uri", uri.toString());
-            result.put("savedFileName", filename);
+            result.put("savedFileName", safeFilename);
             result.put("relativePath", "Download/RemoteTerminal");
             call.resolve(result);
         } catch (Exception error) {

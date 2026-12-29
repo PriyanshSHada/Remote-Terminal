@@ -9,7 +9,8 @@ A Northflank-ready self-hosted relay server compatible with the current **Remote
 - Mobile app connects here over HTTPS
 - Server relays terminal, clipboard, file, and program-control messages between them
 - Supports the Android app routes such as `/api/pairing/:pairingCode/scan` and `/api/session/:sessionId/scan`
-- No third-party cloud involved
+- No third-party relay cloud is required. If you use the optional AI agent,
+  Android sends requests directly to the model provider you configure.
 
 ## Requirements
 
@@ -37,7 +38,7 @@ Set environment variables:
 | `SSL_CERT_FILE` | If HTTPS | - | Path to SSL certificate |
 | `PUBLIC_SERVER_URL` | Recommended | auto-detected | Canonical URL returned to app and agent |
 | `AGENT_SECRET` | No | - | Secret required for desktop agent bootstrap |
-| `JOIN_PASSWORD` | No | - | Default password for manual pairing if the desktop has not set its own |
+| `JOIN_PASSWORD` | No | - | Password required for manual pairing when the desktop has not set its own |
 | `ALLOWED_ORIGINS` | No | `*` | Comma-separated origins for browser HTTP and WebSocket requests |
 | `CORS_ORIGIN` | Legacy | `*` | Backward-compatible CORS setting |
 | `SESSION_TOKEN_LIFETIME_MINUTES` | No | `1440` | Lifetime for mobile session tokens |
@@ -107,16 +108,97 @@ Requests without an Origin header still require the usual authentication.
 
 1. Open Remote Terminal mobile app
 2. Set Server URL to `https://your-service.northflank.app`
-3. Scan the QR code from the desktop agent
-4. If you set `JOIN_PASSWORD`, enter it when prompted
+3. Scan the QR code from the desktop agent. This is the recommended pairing
+   method because the QR code contains the pairing credential.
+4. A pairing code or session ID alone does not authorize a phone. Use QR
+   pairing with the current Android app.
+
+The Android app saves the QR pairing credential encrypted with Android
+Keystore so a saved desktop can reconnect after the app restarts. After
+updating from an older app version, scan the QR code once more to save this
+credential for that existing session.
+
+## Android remote-control features
+
+The Android session's **Tools** tab groups the desktop controls alongside the
+AI Agent:
+
+- **Clipboard** sends text to the desktop, requests desktop clipboard text, and
+  reads or writes the phone clipboard.
+- **System** requests a system-usage report and can enable or stop live usage
+  updates.
+- **Files** browses and previews remote files and supports upload/download.
+  Mobile transfers are limited to 20 MiB; downloaded Android files are saved
+  under `Downloads/RemoteTerminal`.
+- **Programs** lists desktop programs and exposes start/stop actions when the
+  desktop report includes the required program or process IDs.
+
+These controls use the existing desktop relay channels. Their availability
+depends on the paired desktop agent supporting the corresponding operation.
+
+## Android AI coding agent
+
+The Android app's **AI Agent** tab supports both OpenAI-compatible Chat
+Completions APIs and Anthropic Messages APIs. Choose the protocol in app
+**Settings → AI API**:
+
+- **OpenAI-compatible:** OpenAI uses `https://api.openai.com/v1`. Amazon
+  Bedrock Mantle uses `https://bedrock-mantle.us-east-1.api.aws/v1`; select
+  this protocol and use a Bedrock API key and a model available to your AWS
+  account.
+- **Anthropic Messages:** use `https://api.anthropic.com` and an Anthropic API
+  key. Other Anthropic-compatible providers should use their documented base
+  URL and model ID.
+
+Enter the exact model ID supported by the selected provider. The app adds the
+appropriate `/chat/completions` or `/v1/messages` endpoint automatically.
+Provider API access or usage may be billed separately.
+
+Select a project folder in **AI Agent**, describe the task, and confirm the
+data-sharing notice. Review each proposed file diff before applying it. Approve
+each shell command individually, then return its output to the agent when it
+finishes.
+
+The API key is encrypted with Android Keystore. Model requests go directly
+from Android to the configured HTTPS endpoint; the relay does not receive the
+key. Tasks, selected source files, and terminal output are sent to the chosen
+provider. The desktop must be online. Select a project folder and enable
+remote file access for file inspection or edits; desktop-only actions do not
+require a project folder.
+
+For YouTube music requests, the agent resolves the top matching video and
+opens its watch page with autoplay requested. Browser autoplay restrictions
+may still require you to press Play.
+
+### Using the AI agent
+
+1. Pair and connect to the desktop by scanning its QR code.
+2. Open **Settings → AI API**. Choose **OpenAI-compatible** or
+   **Anthropic Messages**, then enter the provider's HTTPS base URL, exact
+   model ID, and API key. For Bedrock Mantle, use
+   `https://bedrock-mantle.us-east-1.api.aws/v1` with **OpenAI-compatible**.
+3. Save settings, open the **AI Agent** tab, and tap **Test API connection**.
+   API access or usage may be billed separately by your provider.
+4. Choose the project folder on the desktop, describe the task, and confirm
+   the data-sharing notice before starting.
+5. Review and approve each proposed file diff and shell command. After a
+   command finishes in the **Terminal** tab, return its output to the agent.
+
+The AI Agent tab is available beside **Terminal**. The API key is encrypted
+with Android Keystore and API requests go directly from Android to the
+provider; the relay does not receive the key. Source files and terminal output
+are sent to the selected API only while running an agent task.
+Agent file reads and writes are limited to 1 MiB per file; source-file contents
+larger than 40 KiB are not sent as model context. Common credential, private-key,
+and Git metadata paths are blocked from the file tools.
 
 ## Security notes
 
 - Always use HTTPS in production
 - Set `AGENT_SECRET` so random agents cannot bootstrap
-- Set `JOIN_PASSWORD` so only authorized phones can pair
-- Pairing without a QR token requires a configured join password. Session IDs
-  and pairing codes alone cannot authorize a phone.
+- Set `JOIN_PASSWORD` to protect manual pairing when supported by the client.
+  Pairing codes and session IDs alone cannot authorize a phone; keep QR codes
+  private.
 - Keep your SSL certificates up to date
 - Firewall the server so only necessary ports are open
 

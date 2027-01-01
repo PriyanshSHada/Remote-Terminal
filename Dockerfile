@@ -5,7 +5,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
-COPY server.js ./
+COPY server.js upload-relay.js ./
 
 ENV NODE_ENV=production
 ENV HOST=0.0.0.0

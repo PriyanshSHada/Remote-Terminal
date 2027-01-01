@@ -23,6 +23,7 @@ const cors = require("cors");
 const { URL } = require("url");
 const { WebSocketServer } = require("ws");
 const { MessagePackHubProtocol } = require("@microsoft/signalr-protocol-msgpack");
+const { createUploadRelay } = require("./upload-relay");
 
 // ==================== CONFIG ====================
 const USE_HTTPS = process.env.HTTPS === "true";
@@ -49,6 +50,7 @@ const agents = new Map(); // agentId -> Agent
 const agentTokens = new Map(); // token -> { agentId, expiresAt }
 const mobileTokens = new Map(); // token -> { sessionId, expiresAt }
 const activeConnections = new Map(); // ws -> Connection
+const uploadRelay = createUploadRelay();
 
 // ==================== MODELS ====================
 class Session {
@@ -277,6 +279,7 @@ function detachChannel(conn, keepShellsAlive = false) {
 }
 
 function closeSession(session) {
+  uploadRelay.removeSession(session.sessionId);
   session.status = "closed";
   notifySessionDisconnected(session);
   for (const hub of Object.values(session.hubs)) {
@@ -511,12 +514,30 @@ function relayInvocation(conn, message, session, hubPath) {
     return sendCompletion(conn.ws, invocationId, undefined, "Peer is not connected");
   }
 
+  if (key === "filesHub" && conn.role === "mobile") {
+    try {
+      if (method === "BeginFileUpload") uploadRelay.begin(session.sessionId, args[1], args[3]);
+      if (method === "UploadFileChunk") uploadRelay.chunk(session.sessionId, args[1], args[2], args[3]);
+      if (method === "RequestCompleteFileUpload") uploadRelay.finish(session.sessionId, args[2]);
+    } catch (error) {
+      return sendCompletion(conn.ws, invocationId, undefined, error.message);
+    }
+  }
+
   // The Android clipboard validates the session ID. Other Android callbacks
   // expect just the payload. The agent expects the ID on every callback.
   let payload = conn.role === "agent" && key !== "clipboardHub" ? args.slice(1) : args;
   if (method === "RequestFileDownload") {
-    // The desktop allocates its read buffer using these server-supplied limits.
-    payload = [session.sessionId, args[1], args[2], MAX_DOWNLOAD_BYTES, DOWNLOAD_CHUNK_BYTES];
+    // Let clients request tighter limits while preserving the server's maximums.
+    const requestedMaxBytes = Number(args[3]);
+    const requestedChunkBytes = Number(args[4]);
+    const maxBytes = Number.isSafeInteger(requestedMaxBytes) && requestedMaxBytes > 0
+      ? Math.min(requestedMaxBytes, MAX_DOWNLOAD_BYTES)
+      : MAX_DOWNLOAD_BYTES;
+    const chunkBytes = Number.isSafeInteger(requestedChunkBytes) && requestedChunkBytes > 0
+      ? Math.max(1024, Math.min(requestedChunkBytes, DOWNLOAD_CHUNK_BYTES))
+      : DOWNLOAD_CHUNK_BYTES;
+    payload = [session.sessionId, args[1], args[2], maxBytes, chunkBytes];
   }
   sendInvocation(peer.ws, target, payload);
   sendCompletion(conn.ws, invocationId, null);
@@ -719,6 +740,13 @@ app.use(
 );
 app.use(express.json({ limit: "50mb" }));
 app.use(express.raw({ type: "application/octet-stream", limit: "100mb" }));
+
+app.get("/api/agent/sessions/:sessionId/files/uploads/:transferId/chunk-bytes", (req, res) => {
+  const session = findSession(req.params.sessionId);
+  const agentId = getAuthAgentId(req);
+  if (!agentId || !session || !isSessionOpen(session) || session.agentId !== agentId) return res.status(401).end();
+  uploadRelay.pull(req, res);
+});
 
 // Health endpoints
 app.get("/health", (req, res) => res.json({ status: "healthy" }));
@@ -1087,7 +1115,7 @@ function startServer() {
   }
 
   setupWebSocket(server);
-  const cleanup = setInterval(cleanupExpiredState, 60 * 60 * 1000);
+  const cleanup = setInterval(() => { cleanupExpiredState(); uploadRelay.cleanup(); }, 60 * 1000);
   server.on("close", () => clearInterval(cleanup));
 
   server.listen(PORT, HOST, () => {

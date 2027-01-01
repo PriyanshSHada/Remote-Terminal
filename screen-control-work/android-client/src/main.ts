@@ -9,9 +9,14 @@ import { Keyboard } from '@capacitor/keyboard';
 import { HubConnection, HubConnectionBuilder, HubConnectionState, HttpTransportType, LogLevel } from '@microsoft/signalr';
 import { MessagePackHubProtocol } from '@microsoft/signalr-protocol-msgpack';
 import { runCodingAgent, type AgentMessage, type ApiProtocol, type CompleteChat, type ToolDefinition } from './ai-agent';
+import { TerminalOutputSanitizer } from './terminal-output';
+import { formatRate, parseSystemSample, type SystemSample } from './system-usage';
+import { runVoiceTurns } from './voice-turns';
+import { buildCompletionCommand, findCommandCompletion } from './agent-command';
+import { ScreenControl } from './screen-control';
 
 type Status = 'online' | 'offline' | 'connecting';
-type Tab = 'terminal' | 'files' | 'tools' | 'agent' | 'session';
+type Tab = 'terminal' | 'files' | 'tools' | 'agent' | 'session' | 'screen';
 type UtilityTab = 'clipboard' | 'system' | 'programs';
 type Session = {
   id: string;
@@ -29,6 +34,9 @@ type Store = {
   aiProtocol: ApiProtocol;
   aiBaseUrl: string;
   aiModel: string;
+  aiDataConsent?: boolean;
+  autoAgentActions?: boolean;
+  voiceLanguage?: string;
   sessions: Session[];
   activeSessionId?: string;
 };
@@ -62,7 +70,7 @@ type PendingAction =
       newContent: string;
       resolve: (result: string) => void;
     };
-type RunningCommand = { command: string; output: string; resolve: (result: string) => void };
+type RunningCommand = { command: string; output: string; resolve: (result: string) => void; marker?: string; timer?: number };
 type NormalizedPath = { prefix: string; segments: string[]; windows: boolean };
 type PendingResult<T> = { resolve: (value: T) => void; reject: (error: Error) => void; timer: number };
 type PendingDownload = {
@@ -71,10 +79,18 @@ type PendingDownload = {
   timer: number;
   chunks: Map<number, Uint8Array>;
   maxBytes: number;
+  timeoutMs: number;
   totalSize?: number;
 };
 type RemoteDownloadsPlugin = {
   saveBase64(options: { filename: string; data: string }): Promise<{ uri: string; savedFileName: string }>;
+};
+type VoiceConversationPlugin = {
+  listen(options?: { continuous?: boolean; interruptSpeech?: boolean; language?: string }): Promise<{ text: string }>;
+  cancelListening(): Promise<void>;
+  speak(options: { text: string }): Promise<{ completed: boolean; interrupted?: boolean }>;
+  stopSpeaking(): Promise<void>;
+  canInterruptByVoice(): Promise<{ available: boolean }>;
 };
 
 const DEFAULT_BACKEND_URL = 'https://p01--render-backend--xqlzxs8pdyk7.code.run';
@@ -86,10 +102,12 @@ const AI_BASE_URL_EXAMPLES: Record<ApiProtocol, string> = {
 const STORAGE_KEY = 'remote-terminal.rebuild';
 const MAX_AGENT_FILE_BYTES = 1024 * 1024;
 const MAX_AGENT_TEXT_BYTES = 256 * 1024;
+const MAX_WORKSPACE_SEARCH_RESULTS = 25;
 const MAX_COMMAND_CHARS = 2000;
 const MAX_REMOTE_TRANSFER_BYTES = 20 * 1024 * 1024;
 const aiProvider = registerPlugin<AiProviderPlugin>('AiProvider');
 const remoteDownloads = registerPlugin<RemoteDownloadsPlugin>('RemoteDownloads');
+const voiceConversation = registerPlugin<VoiceConversationPlugin>('VoiceConversation');
 
 // Keep the navigation from covering the editor when Android opens its keyboard.
 if (Capacitor.isNativePlatform()) {
@@ -104,6 +122,8 @@ function loadStore(): Store {
     aiProtocol: 'openai',
     aiBaseUrl: DEFAULT_AI_URL,
     aiModel: 'gpt-4.1-mini',
+    aiDataConsent: true,
+    autoAgentActions: true,
     sessions: []
   };
   try {
@@ -150,6 +170,7 @@ let active = store.activeSessionId && store.sessions.some(session => session.id 
 let tab: Tab = 'terminal';
 let utilityTab: UtilityTab = 'clipboard';
 let output = 'Remote Terminal ready.';
+let terminalOutputSanitizer = new TerminalOutputSanitizer();
 let terminalFollowOutput = true;
 let pairingStatus = '';
 let apiTestStatus = '';
@@ -177,6 +198,17 @@ let filePreviewContent = '';
 let filePreviewError = '';
 let filePreviewLoading = false;
 let aiConversation: ChatEntry[] = [];
+const aiConversationBySession = new Map<string, ChatEntry[]>();
+let agentDraft = '';
+let agentConsent = store.aiDataConsent !== false;
+let voiceListening = false;
+let voiceReplies = false;
+let voiceStatus = '';
+let voiceGeneration = 0;
+let voiceMode = false;
+let voiceModeGeneration = 0;
+let voiceSpeaking = false;
+let voiceInterruptRequested = false;
 let requestSequence = 0;
 const pendingListings = new Map<string, PendingResult<DirectoryListing>>();
 const pendingFileResults = new Map<string, PendingResult<FileOperationResult>>();
@@ -187,9 +219,10 @@ let clipboardRequestGeneration = 0;
 let systemUsage: unknown;
 let systemUsageReceivedAt = 0;
 let activeSystemUsageRequestId = '';
-let systemUsageSharing = false;
-let systemUsageSharingPending: boolean | undefined;
-let systemUsageSharingRequestGeneration = 0;
+let systemUsageSharing: boolean | undefined;
+let systemSharingCheckGeneration = 0;
+let systemMonitoring = true;
+let systemHistory: SystemSample[] = [];
 let systemUsageStatus = '';
 let programItems: unknown[] | undefined;
 let programStatus = '';
@@ -203,6 +236,7 @@ let fileTransferStatus = '';
 
 const app = document.querySelector<HTMLDivElement>('#app');
 if (!app) throw new Error('App root element #app was not found.');
+const screenControl = new ScreenControl(() => { if (tab === 'screen' && current()) render(); });
 const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]') ?? document.head.appendChild(document.createElement('link'));
 favicon.rel = 'icon';
 favicon.href = faviconUrl;
@@ -224,6 +258,7 @@ const tabIcon = (name: Tab) => {
     agent: '<path d="m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3Z"/><path d="m19 14 1 2.5 2.5 1-2.5 1L19 21l-1-2.5-2.5-1 2.5-1L19 14Z"/>',
     files: '<path d="M3.5 7.5h6l2 2h9v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10Z"/><path d="M3.5 7.5v-1a2 2 0 0 1 2-2h4l2 2h5"/>',
     tools: '<path d="M14.5 6.5a4.5 4.5 0 0 0-5.8 5.8l-5.1 5.1a2.1 2.1 0 0 0 3 3l5.1-5.1a4.5 4.5 0 0 0 5.8-5.8l-2.7 2.7-3-3 2.7-2.7Z"/>',
+    screen: '<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4"/>',
     session: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>'
   };
   return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name]}</svg>`;
@@ -275,7 +310,7 @@ function filesExplorerView(): string {
       <div class="files-toolbar-actions"><button class="secondary" data-a="browse-up" ${!filesReady || !browsePath || isRemoteRoot(browsePath) || browseLoading ? 'disabled' : ''}>Up one level</button><button class="secondary" data-a="browse-refresh" ${!filesReady || browseEntries === undefined || browseLoading ? 'disabled' : ''}>Refresh</button></div>
     </div>
     <form id="remote-path-form" class="remote-path-form"><label for="remote-path">Folder path</label><div class="remote-path-row"><input id="remote-path" value="${escapeHtml(browsePath)}" placeholder="Browse from desktop root" ${!filesReady ? 'disabled' : ''}><button class="primary" ${!filesReady ? 'disabled' : ''}>Go</button></div></form>
-    <form id="remote-upload-form" class="remote-upload-form"><div class="remote-upload-heading"><div><strong>Upload to this folder</strong><span>Up to ${formatBytes(MAX_REMOTE_TRANSFER_BYTES)}</span></div></div><div class="remote-upload-row"><input id="remote-upload-file" type="file" aria-label="Choose a file to upload" ${!filesReady || browseEntries === undefined ? 'disabled' : ''}><button class="secondary" ${!filesReady || browseEntries === undefined ? 'disabled' : ''}>Upload file</button></div></form>
+    <form id="remote-upload-form" class="remote-upload-form"><div class="remote-upload-heading"><div><strong>Upload to this folder</strong><span>${browsePath ? `Up to ${formatBytes(MAX_REMOTE_TRANSFER_BYTES)}` : 'Open a folder to upload files'}</span></div></div><div class="remote-upload-row"><input id="remote-upload-file" type="file" aria-label="Choose a file to upload" ${!filesReady || browseEntries === undefined || !browsePath ? 'disabled' : ''}><button class="secondary" ${!filesReady || browseEntries === undefined || !browsePath ? 'disabled' : ''}>Upload file</button></div></form>
     ${fileTransferStatus ? `<p class="${fileTransferStatus.startsWith('File transfer error:') ? 'error' : 'hint'}">${escapeHtml(fileTransferStatus)}</p>` : ''}
     ${browseError && browseEntries === undefined ? `<p class="error file-error">${escapeHtml(browseError)}</p>` : ''}
     ${browseLoading
@@ -305,7 +340,7 @@ function pendingActionView(): string {
 
 function runningCommandView(): string {
   if (!runningCommand) return '';
-  return `<section class="approval-card"><p class="eyebrow">COMMAND RUNNING</p><pre>${escapeHtml(runningCommand.command)}</pre><p class="hint">Watch the Terminal tab. When the command finishes, return its captured output to the agent.</p><pre class="command-output">${escapeHtml(runningCommand.output || 'Waiting for terminal output…')}</pre><div class="actions"><button class="primary" data-a="command-done">Return output to agent</button><button class="danger" data-a="interrupt-agent-command">Interrupt</button></div></section>`;
+  return `<section class="approval-card"><p class="eyebrow">COMMAND RUNNING</p><pre>${escapeHtml(runningCommand.command)}</pre><p class="hint">${runningCommand.marker ? 'The agent will continue when this command finishes.' : 'Watch the Terminal tab. When the command finishes, return its captured output to the agent.'}</p><pre class="command-output">${escapeHtml(runningCommand.output || 'Waiting for terminal output…')}</pre><div class="actions">${runningCommand.marker ? '' : '<button class="primary" data-a="command-done">Return output to agent</button>'}<button class="danger" data-a="interrupt-agent-command">Interrupt</button></div></section>`;
 }
 
 function agentProgressView(): string {
@@ -313,34 +348,42 @@ function agentProgressView(): string {
   return `<section class="panel agent-live" role="status" aria-live="polite"><span class="agent-spinner" aria-hidden="true"></span><div class="agent-live-copy"><strong>Agent is working</strong><p id="agent-live-message">${escapeHtml(agentProgressText || 'Preparing the request…')}</p><small>Waiting for the provider can take a little while. Errors will appear in the activity below.</small></div><span id="agent-live-elapsed">0:00</span></section>`;
 }
 
+function agentConversationView(): string {
+  return `<section class="panel agent-activity"><div class="agent-activity-heading"><div><p class="eyebrow">CONVERSATION</p><h3>Chat</h3></div><div>${aiConversation.length ? `<span>${aiConversation.length} updates</span><button type="button" class="text-button" data-a="clear-agent-context" ${agentRunning ? 'disabled' : ''}>Clear</button>` : ''}</div></div><div class="agent-transcript" id="agent-transcript" aria-live="polite">${aiConversation.map((entry, index) => {
+    const errorClass = entry.role === 'status' && /^(Agent stopped with an error:|Tool failed:)/.test(entry.text) ? ' error' : '';
+    return `<article class="chat-entry ${entry.role}${errorClass}"><div class="chat-entry-heading"><strong>${entry.role === 'user' ? 'You' : entry.role === 'assistant' ? 'Agent' : 'Status'}</strong>${entry.role === 'assistant' && Capacitor.isNativePlatform() ? `<button type="button" class="chat-speak" data-a="speak-message" data-index="${index}" aria-label="Read agent message aloud" ${voiceMode ? 'disabled' : ''}>Listen</button>` : ''}</div><p>${escapeHtml(entry.text)}</p></article>`;
+  }).join('') || '<div class="agent-empty"><span aria-hidden="true">✦</span><strong>Start a conversation</strong><p>Type or speak a message. Your conversation stays here while the app is open.</p></div>'}</div></section>`;
+}
+
 function agentPage(session: Session): string {
   const workspace = session.workspacePath || '';
   const apiStatus = !nativeAiAvailable ? 'Open the Android app to set up AI'
     : aiKeyConfigured ? 'API key saved securely' : 'API key needed';
   const providerName = store.aiProtocol === 'anthropic' ? 'Anthropic Messages' : 'OpenAI-compatible';
-  return `<section class="agent-intro"><div class="agent-intro-heading"><div><p class="eyebrow">AI AGENT</p><h2>Start a task</h2></div>${pill(session.status)}</div><p>A project folder is needed for file changes. Desktop actions such as opening YouTube work without one. You approve every command.</p></section>
-    ${agentProgressView()}
-    <form id="agent-form" class="panel agent-form"><div class="agent-task-heading"><p class="eyebrow">YOUR TASK</p><h3>What do you want done?</h3></div>
+  return `<section class="agent-intro"><div class="agent-intro-heading"><div><p class="eyebrow">AI AGENT</p><h2>Chat with your agent</h2></div>${pill(session.status)}</div><p>Ask a question or work on your desktop.</p></section>
+    ${agentProgressView()}${pendingActionView()}${runningCommandView()}${agentConversationView()}
+    <form id="agent-form" class="panel agent-form"><div class="agent-task-heading"><p class="eyebrow">YOUR MESSAGE</p><h3>Send a message</h3></div>
       <div class="agent-task-workspace"><span>Workspace</span><code>${escapeHtml(workspace || 'Not selected')}</code><button type="button" class="text-button" data-a="browse-root">Choose</button></div>
-      <label class="agent-task-label"><span class="visually-hidden">Task instructions</span><textarea id="agent-task" rows="3" maxlength="5000" placeholder="Example: Open YouTube and search for a song, or fix a project bug."></textarea></label>
-      <label class="consent"><input id="ai-data-consent" type="checkbox"><span><strong>Allow project context to be sent to the AI provider</strong><small>Your task, selected files, and command output may be shared with ${escapeHtml(providerName)}.</small></span></label>
-      <div class="agent-submit-row"><button class="primary agent-submit" ${agentRunning ? 'disabled' : ''}>${agentRunning ? 'Agent working…' : 'Start task'}</button><button type="button" class="secondary" data-a="stop-agent" ${agentRunning ? '' : 'disabled'}>Stop</button></div>
+      <label class="agent-task-label"><span class="visually-hidden">Your message</span><textarea id="agent-task" rows="3" maxlength="5000" placeholder="Ask a question or describe a task…">${escapeHtml(agentDraft)}</textarea></label>
+      <div class="voice-conversation"><button type="button" class="${voiceMode ? 'danger' : 'primary'} voice-conversation-button" data-a="voice-mode" ${!Capacitor.isNativePlatform() || (!voiceMode && agentRunning) ? 'disabled' : ''}>${voiceMode ? '■ Stop voice conversation' : '🎙 Start voice conversation'}</button>${voiceMode && voiceSpeaking ? '<button type="button" class="secondary voice-conversation-button" data-a="voice-interrupt">Interrupt and speak</button>' : ''}<p>Messages send automatically. The agent replies aloud and keeps listening through pauses. Use wired headphones to interrupt by speaking.</p></div>
+      <label class="voice-language">Voice language<select id="voice-language" ${voiceMode || voiceListening ? 'disabled' : ''}><option value="" ${!store.voiceLanguage ? 'selected' : ''}>Device default</option><option value="hi-IN" ${store.voiceLanguage === 'hi-IN' ? 'selected' : ''}>हिन्दी (Hindi)</option><option value="en-IN" ${store.voiceLanguage === 'en-IN' ? 'selected' : ''}>English (India)</option></select></label>
+      <button type="button" class="secondary agent-auto-toggle" data-a="agent-auto" aria-pressed="${store.autoAgentActions !== false}" ${agentRunning ? 'disabled' : ''}>${store.autoAgentActions !== false ? 'Automatic desktop actions on' : 'Desktop actions require approval'}</button><p class="voice-hint">${store.autoAgentActions !== false ? 'The agent can run commands and change workspace files without asking each time. Use Stop task to interrupt.' : 'The agent will ask before running commands or changing files.'}</p>
+      <div class="voice-controls"><button type="button" class="secondary voice-mic ${voiceListening && !voiceMode ? 'listening' : ''}" data-a="voice-listen" ${!Capacitor.isNativePlatform() || agentRunning || voiceMode ? 'disabled' : ''}>${voiceListening && !voiceMode ? '■ Stop listening' : '🎙 Dictate'}</button><button type="button" class="secondary voice-toggle" data-a="voice-replies" aria-pressed="${voiceReplies}" ${!Capacitor.isNativePlatform() || voiceMode ? 'disabled' : ''}>${voiceReplies ? '🔊 Replies on' : '🔇 Replies off'}</button><button type="button" class="text-button" data-a="voice-stop-speech" ${!Capacitor.isNativePlatform() || voiceMode ? 'disabled' : ''}>Stop audio</button></div>
+      <p class="voice-hint" role="status">${escapeHtml(voiceStatus || (Capacitor.isNativePlatform() ? 'Dictate lets you review text first. Your device’s speech service may use the internet.' : 'Voice conversation is available in the Android app.'))}</p>
+      <label class="consent"><input id="ai-data-consent" type="checkbox" ${agentConsent ? 'checked' : ''} ${voiceMode ? 'disabled' : ''}><span><strong>Allow messages and project context to be sent to the AI provider</strong><small>Your messages, selected files, and command output may be shared with ${escapeHtml(providerName)}.</small></span></label>
+      <div class="agent-submit-row"><button class="primary agent-submit" ${agentRunning || voiceListening || voiceMode ? 'disabled' : ''}>${agentRunning ? 'Agent working…' : 'Send message'}</button><button type="button" class="secondary" data-a="stop-agent" ${agentRunning ? '' : 'disabled'}>Stop task</button></div>
     </form>
     <section class="panel agent-provider">
       <div class="agent-provider-info"><span class="agent-provider-mark ${aiKeyConfigured && nativeAiAvailable ? 'ready' : ''}" aria-hidden="true">${aiKeyConfigured && nativeAiAvailable ? '✓' : 'AI'}</span><div><strong>${escapeHtml(providerName)}</strong><p>${escapeHtml(apiStatus)}</p><small>${escapeHtml(store.aiModel || 'No model selected')}</small></div></div>
       <div class="agent-provider-actions"><button type="button" class="secondary" data-a="settings">Configure</button><button type="button" class="secondary" data-a="test-ai" ${!nativeAiAvailable || !aiKeyConfigured || apiTestRunning ? 'disabled' : ''}>${apiTestRunning ? 'Testing…' : 'Test API'}</button></div>
       ${apiTestStatus ? `<p class="agent-api-result ${apiTestStatus.startsWith('Connection successful') ? 'success' : apiTestStatus.startsWith('Testing') ? 'pending' : 'error'}">${escapeHtml(apiTestStatus)}</p>` : ''}
-      <details class="agent-help"><summary>Provider setup &amp; data privacy</summary><p>Use OpenAI-compatible Chat Completions or Anthropic Messages. For Bedrock Mantle choose OpenAI-compatible and use <code>https://bedrock-mantle.us-east-1.api.aws/v1</code>. For Anthropic use <code>https://api.anthropic.com</code>.</p><p>Your API key is encrypted on this Android device. Your task, selected project files, and terminal output are sent directly to your configured provider; each command and file write still requires your approval.</p></details>
+      <details class="agent-help"><summary>Provider setup &amp; data privacy</summary><p>Use OpenAI-compatible Chat Completions or Anthropic Messages. For Bedrock Mantle choose OpenAI-compatible and use <code>https://bedrock-mantle.us-east-1.api.aws/v1</code>. For Anthropic use <code>https://api.anthropic.com</code>.</p><p>Your API key is encrypted on this Android device. Your task, selected project files, and terminal output are sent directly to your configured provider. Commands and file writes follow the automatic desktop actions setting above.</p></details>
     </section>
     <section class="panel agent-workspace"><div class="agent-workspace-heading"><div><p class="eyebrow">PROJECT WORKSPACE</p><strong>${workspace ? 'Agent can access this folder' : 'Choose a project folder'}</strong></div><button type="button" class="secondary" data-a="browse-root">Browse folders</button></div>
       <code class="agent-workspace-path">${escapeHtml(workspace || 'No workspace selected')}</code>
       <details class="agent-path-entry"><summary>Enter a folder path manually</summary><label>Absolute desktop path<input id="workspace-path" value="${escapeHtml(workspace)}" placeholder="/home/user/project or C:\\Users\\you\\project"></label><button type="button" class="secondary" data-a="save-workspace">Save path</button></details>
       ${browseView()}</section>
-    ${pendingActionView()}${runningCommandView()}
-    <section class="panel agent-activity"><div class="agent-activity-heading"><div><p class="eyebrow">TASK HISTORY</p><h3>Activity</h3></div>${aiConversation.length ? `<span>${aiConversation.length} updates</span>` : ''}</div><div class="agent-transcript" id="agent-transcript" aria-live="polite">${aiConversation.map(entry => {
-      const errorClass = entry.role === 'status' && /^(Agent stopped with an error:|Tool failed:)/.test(entry.text) ? ' error' : '';
-      return `<article class="chat-entry ${entry.role}${errorClass}"><strong>${entry.role === 'user' ? 'You' : entry.role === 'assistant' ? 'Agent' : 'Status'}</strong><p>${escapeHtml(entry.text)}</p></article>`;
-    }).join('') || '<div class="agent-empty"><span aria-hidden="true">✦</span><strong>Ready when you are</strong><p>Start a task to see the agent’s progress, approvals, and results here.</p></div>'}</div></section>`;
+    `;
 }
 
 function filesPage(session: Session): string {
@@ -496,7 +539,18 @@ function collectUsageMetrics(value: unknown, path: string, metrics: UsageMetric[
 }
 
 function systemUsageView(): string {
-  if (systemUsage === undefined) return '<p class="empty control-empty">No system report received yet.</p>';
+  if (systemUsage === undefined) return `<div class="system-empty"><span aria-hidden="true">◴</span><strong>${systemUsageSharing === false ? 'System sharing is off' : 'Waiting for a system report'}</strong><p>${systemUsageSharing === false ? 'Enable system usage sharing in the desktop app settings.' : 'The first reading will appear here when the desktop responds.'}</p></div>`;
+  const sample = parseSystemSample(systemUsage);
+  if (sample) {
+    const percentCard = (label: string, value: number | null, key: 'cpu' | 'memory' | 'disk', icon: string) => {
+      const readings = systemHistory.map(item => item[key]);
+      const lastMissing = readings.lastIndexOf(null);
+      const points = readings.slice(lastMissing + 1) as number[];
+      const graph = points.length > 1 ? `<svg class="system-sparkline" viewBox="0 0 100 30" preserveAspectRatio="none" aria-hidden="true"><polyline points="${points.map((point, i) => `${(i * 100 / (points.length - 1)).toFixed(1)},${(29 - point * .28).toFixed(1)}`).join(' ')}"/></svg>` : '';
+      return `<article class="system-metric ${key}"><div class="system-metric-top"><span class="system-metric-icon" aria-hidden="true">${icon}</span><span>${label}</span></div><strong>${value === null ? '—' : `${value.toLocaleString(undefined, { maximumFractionDigits: 1 })}<small>%</small>`}</strong><span class="system-metric-caption">${value === null ? 'Not reported' : 'Current usage'}</span>${value === null ? '' : `<div class="system-meter" role="meter" aria-label="${label} usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${value}"><i style="width:${value}%"></i></div>`}${graph}</article>`;
+    };
+    return `<div class="system-dashboard"><div class="system-metric-grid">${percentCard('Processor', sample.cpu, 'cpu', '◈')}${percentCard('Memory', sample.memory, 'memory', '▦')}${percentCard('Storage', sample.disk, 'disk', '▤')}</div><section class="system-network"><div class="system-network-heading"><span class="system-metric-icon" aria-hidden="true">⇅</span><div><strong>Network activity</strong><p>Current transfer speed</p></div></div><div class="system-network-values"><div><span>↓ Download</span><strong>${formatRate(sample.download)}</strong></div><div><span>↑ Upload</span><strong>${formatRate(sample.upload)}</strong></div></div></section></div><details class="usage-raw"><summary>Raw report</summary><pre class="usage-data">${escapeHtml(displayValue(systemUsage))}</pre></details>`;
+  }
   const metrics: UsageMetric[] = [];
   collectUsageMetrics(systemUsage, '', metrics);
   const categoryOrder = ['Processor', 'Memory', 'Storage', 'Network', 'Graphics', 'Power', 'System', 'Other'];
@@ -513,18 +567,60 @@ function systemUsageView(): string {
 
 function systemPage(session: Session): string {
   const ready = Boolean(terminalHub && terminalHub.state === HubConnectionState.Connected && session.status === 'online');
-  const sharingAction = systemUsageSharing ? 'Stop live updates' : 'Start live updates';
-  const sharingLabel = systemUsageSharingPending === undefined
-    ? sharingAction
-    : systemUsageSharingPending ? 'Starting live updates…' : 'Stopping live updates…';
   return `<section class="control-intro"><div><p class="eyebrow">SYSTEM USAGE</p><h2>Desktop resources</h2><p>Monitor processor, memory, storage, and other reported details.</p></div>
       <span class="file-connection ${ready ? 'ready' : ''}"><i></i>${ready ? 'Terminal connected' : 'Desktop offline'}</span></section>
-    <section class="panel control-panel">
-      <div class="system-actions"><button class="primary" data-a="system-refresh" ${!ready ? 'disabled' : ''}>Refresh now</button><button class="system-sharing-button ${systemUsageSharing ? 'enabled' : ''}" data-a="system-sharing" data-enabled="${systemUsageSharing}" aria-pressed="${systemUsageSharing}" aria-busy="${systemUsageSharingPending !== undefined}" ${!ready ? 'disabled' : ''}><span class="switch-track" aria-hidden="true"><i></i></span><span>${sharingLabel}</span></button></div>
-      ${systemUsageStatus ? `<p class="${systemUsageStatus.startsWith('System usage error:') ? 'error' : 'hint'}">${escapeHtml(systemUsageStatus)}</p>` : ''}
-      ${systemUsage !== undefined ? `<details class="usage-help"><summary>How to read this report</summary><p>Processor and memory sections describe desktop resource use. Percentages include a bar; byte values are converted to B, KiB, MiB, or GiB. Other values keep the units sent by the desktop.</p></details>` : ''}
-      <div class="usage-report">${systemUsage !== undefined ? `<div class="usage-report-heading"><div><strong>Latest usage snapshot</strong><span>Updated ${systemUsageReceivedAt ? new Date(systemUsageReceivedAt).toLocaleTimeString() : ''}</span></div>${systemUsageSharing ? '<span class="live-indicator"><i></i>Live</span>' : ''}</div>` : ''}${systemUsageView()}</div>
+    <section class="panel control-panel system-panel">
+      <div class="system-overview"><div><p class="eyebrow">RESOURCE MONITOR</p><h3>System overview</h3><span id="system-updated">${systemUpdateLabel()}</span></div><span id="system-live-state" class="system-live-state">${systemLiveLabel()}</span></div>
+      <div class="system-actions"><button class="primary" data-a="system-refresh" ${!ready || systemUsageSharing === false ? 'disabled' : ''}>Refresh now</button><button class="secondary" data-a="system-monitor" aria-pressed="${systemMonitoring}">${systemMonitoring ? 'Pause updates' : 'Resume updates'}</button></div>
+      <p class="system-permission">${systemUsageSharing === false ? 'Enable system usage sharing in the desktop app settings.' : systemUsageSharing === undefined ? 'Checking desktop sharing settings…' : systemMonitoring ? 'Updates every 5 seconds while this screen is open.' : 'Automatic updates are paused.'}</p>
+      <p id="system-status" role="status" class="${systemUsageStatus.startsWith('System usage error:') ? 'error' : 'hint'}" ${systemUsageStatus ? '' : 'hidden'}>${escapeHtml(systemUsageStatus)}</p>
+      <div class="usage-report" id="system-report">${systemUsageView()}</div>
     </section>`;
+}
+
+function systemUpdateLabel(): string {
+  if (!systemUsageReceivedAt) return 'No readings yet';
+  const seconds = Math.max(0, Math.floor((Date.now() - systemUsageReceivedAt) / 1000));
+  return seconds < 5 ? 'Updated just now' : `Updated ${seconds} seconds ago`;
+}
+
+function systemLiveLabel(): string {
+  if (current()?.status !== 'online') return 'Offline';
+  if (systemUsageSharing === false) return 'Sharing off';
+  if (systemUsageSharing === undefined) return 'Checking';
+  if (!systemMonitoring) return 'Paused';
+  if (!systemUsageReceivedAt) return 'Waiting';
+  return Date.now() - systemUsageReceivedAt > 15_000 ? 'Waiting for update' : '● Live';
+}
+
+function updateSystemReport(): void {
+  const report = document.querySelector<HTMLElement>('#system-report');
+  if (!report) return;
+  const previousRaw = report.querySelector<HTMLDetailsElement>('.usage-raw');
+  report.innerHTML = systemUsageView();
+  const raw = report.querySelector<HTMLDetailsElement>('.usage-raw');
+  if (raw && previousRaw) {
+    const previousData = previousRaw.querySelector('pre');
+    if (previousData) previousData.textContent = displayValue(systemUsage);
+    raw.replaceWith(previousRaw);
+  }
+  updateSystemClock();
+  const status = document.querySelector<HTMLElement>('#system-status');
+  if (status) {
+    status.textContent = systemUsageStatus;
+    status.hidden = !systemUsageStatus;
+    status.className = systemUsageStatus.startsWith('System usage error:') ? 'error' : 'hint';
+  }
+}
+
+function updateSystemClock(): void {
+  const updated = document.querySelector<HTMLElement>('#system-updated');
+  const state = document.querySelector<HTMLElement>('#system-live-state');
+  if (updated) updated.textContent = systemUpdateLabel();
+  if (state) {
+    state.textContent = systemLiveLabel();
+    state.classList.toggle('live', state.textContent === '● Live');
+  }
 }
 
 function getProgramField(program: unknown, names: string[]): string {
@@ -595,18 +691,20 @@ function sessionPage(session: Session): string {
 
 function sessionPageFor(session: Session): string {
   const content = tab === 'terminal' ? terminalPage(session)
+    : tab === 'screen' ? screenControl.view(session.status === 'online' && Boolean(sessionToken))
     : tab === 'files' ? filesPage(session)
       : tab === 'tools' ? toolsPage(session)
         : tab === 'agent' ? agentPage(session)
           : sessionPage(session);
   return head(`<section class="session-header"><button class="back" data-a="home" aria-label="Back to saved desktops">‹</button><div><p class="eyebrow">${escapeHtml(session.os)} DESKTOP</p><h1>${escapeHtml(session.name)}</h1><p class="session-meta">${escapeHtml(session.host)} · ${pill(session.status)}</p></div><button class="danger" data-a="leave">Disconnect</button></section>
     ${session.connectionError ? `<p class="error connection-error">${escapeHtml(session.connectionError)}</p>` : ''}
-    <nav class="tabs" aria-label="Session navigation">${(['terminal', 'agent', 'files', 'tools', 'session'] as Tab[]).map(name => `<button type="button" data-a="tab" data-tab="${name}" aria-current="${tab === name ? 'page' : 'false'}" class="${tab === name ? 'selected' : ''}"><span class="tab-icon">${tabIcon(name)}</span><span class="tab-label">${name === 'agent' ? 'AI Agent' : name[0].toUpperCase() + name.slice(1)}</span></button>`).join('')}</nav>${content}`, 'session-shell');
+    <nav class="tabs" aria-label="Session navigation">${(['terminal', 'screen', 'agent', 'files', 'tools', 'session'] as Tab[]).map(name => `<button type="button" data-a="tab" data-tab="${name}" aria-current="${tab === name ? 'page' : 'false'}" class="${tab === name ? 'selected' : ''}"><span class="tab-icon">${tabIcon(name)}</span><span class="tab-label">${name === 'agent' ? 'AI Agent' : name[0].toUpperCase() + name.slice(1)}</span></button>`).join('')}</nav>${content}`, 'session-shell');
 }
 
 function render(): void {
   app!.innerHTML = active && current() ? sessionPageFor(current()!) : homePage();
   bind();
+  if (tab === 'screen') screenControl.bind();
 }
 
 function scrollToAgentActivity(): void {
@@ -660,8 +758,10 @@ function newHub(url: string): HubConnection {
 
 function appendOutput(chunk: string): void {
   if (!chunk) return;
-  output = `${output}${chunk}`.slice(-300_000);
-  if (runningCommand) runningCommand.output = `${runningCommand.output}${chunk}`.slice(-40_000);
+  const cleanChunk = terminalOutputSanitizer.write(chunk);
+  if (!cleanChunk) return;
+  output = `${output}${cleanChunk}`.slice(-300_000);
+  if (runningCommand) runningCommand.output = `${runningCommand.output}${cleanChunk}`.slice(-40_000);
   if (active && current()) {
     const terminal = document.querySelector<HTMLPreElement>('#terminal-output');
     if (terminal) {
@@ -673,6 +773,68 @@ function appendOutput(chunk: string): void {
     const commandOutput = document.querySelector<HTMLPreElement>('.command-output');
     if (commandOutput && runningCommand) commandOutput.textContent = runningCommand.output || 'Waiting for terminal output…';
   }
+  const run = runningCommand;
+  if (run?.marker) {
+    const completion = findCommandCompletion(run.output, run.marker);
+    if (completion !== undefined) {
+      if (run.timer !== undefined) window.clearTimeout(run.timer);
+      runningCommand = undefined;
+      const blocked = /this command is blocked/i.test(completion);
+      run.resolve(`${blocked ? 'The desktop reported the command was blocked.' : 'The shell returned after the command; exit status was not captured.'}\nCaptured output:\n${completion.slice(-20_000) || '(no output)'}`);
+      addConversation('status', blocked ? 'The desktop blocked this command.' : 'The shell returned after the command.');
+    }
+  }
+}
+
+async function executeAutomaticCommand(command: string, reason: string, allowed: () => boolean): Promise<string> {
+  const session = current();
+  const hub = terminalHub;
+  if (!allowed() || !session || !hub || hub.state !== HubConnectionState.Connected) throw new Error('The desktop is not connected or the agent was stopped.');
+  if (runningCommand || pendingAction) throw new Error('Finish the current action before starting another.');
+  const random = crypto.getRandomValues(new Uint8Array(16));
+  const marker = `RTDONE_${Array.from(random, value => value.toString(16).padStart(2, '0')).join('')}`;
+  const commandLine = buildCompletionCommand(command, /windows/i.test(session.os), marker);
+  return new Promise<string>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      if (runningCommand?.marker !== marker) return;
+      runningCommand = undefined;
+      agentGeneration += 1;
+      agentRunning = false;
+      clearAgentProgress();
+      if (voiceMode) stopVoiceMode('The command did not report completion. Voice conversation stopped.');
+      addConversation('status', 'Command timed out. It may still be running on the desktop; the agent stopped and did not run further actions.');
+      resolve('The command did not report completion and may still be running. The agent stopped.');
+      render();
+    }, 120_000);
+    runningCommand = { command, output: '', resolve, marker, timer };
+    addConversation('status', `Running automatically: ${reason}\n${command}`);
+    if (!allowed()) {
+      window.clearTimeout(timer);
+      runningCommand = undefined;
+      reject(new Error('The agent was stopped before the command was sent.'));
+      return;
+    }
+    void hub.invoke('SendCommand', session.id, `${commandLine}\r\n`).catch(error => {
+      if (runningCommand?.marker !== marker) return;
+      window.clearTimeout(timer);
+      runningCommand = undefined;
+      reject(error instanceof Error ? error : new Error(String(error)));
+      if (tab === 'agent') render();
+    });
+  });
+}
+
+function abortAutomaticCommand(message: string): void {
+  const run = runningCommand;
+  if (!run?.marker) return;
+  if (run.timer !== undefined) window.clearTimeout(run.timer);
+  runningCommand = undefined;
+  agentGeneration += 1;
+  agentRunning = false;
+  clearAgentProgress();
+  if (voiceMode) stopVoiceMode(message);
+  run.resolve(message);
+  addConversation('status', message);
 }
 
 function resolvePendingResult<T>(map: Map<string, PendingResult<T>>, id: string, value: T): void {
@@ -822,6 +984,7 @@ async function scanQrPairing(): Promise<void> {
 }
 
 async function connect(session: Session, initialPairing?: PairingResponse): Promise<void> {
+  terminalOutputSanitizer.reset();
   session.status = 'connecting';
   session.connectionError = undefined;
   save();
@@ -871,20 +1034,25 @@ async function connect(session: Session, initialPairing?: PairingResponse): Prom
       if (terminalHub !== activeTerminalHub) return;
       systemUsage = args.length === 1 ? args[0] : args;
       systemUsageReceivedAt = Date.now();
+      const sample = parseSystemSample(systemUsage);
+      if (sample) systemHistory = [...systemHistory, sample].slice(-30);
       activeSystemUsageRequestId = '';
       systemUsageStatus = '';
-      if (tab === 'tools' && utilityTab === 'system') render();
+      if (tab === 'tools' && utilityTab === 'system') updateSystemReport();
     });
     activeTerminalHub.on('ReceiveSystemUsageSharing', (...args: unknown[]) => {
       if (terminalHub !== activeTerminalHub) return;
       const state = args.find(value => typeof value === 'boolean');
-      if (typeof state === 'boolean' &&
-        (systemUsageSharingPending === undefined || systemUsageSharingPending === state)) {
+      if (typeof state === 'boolean') {
+        systemSharingCheckGeneration++;
         systemUsageSharing = state;
-        systemUsageSharingPending = undefined;
-        systemUsageStatus = state ? 'Live system updates are running.' : 'Live system updates stopped.';
+        systemUsageStatus = '';
+        if (!state) activeSystemUsageRequestId = '';
       }
-      if (tab === 'tools' && utilityTab === 'system') render();
+      if (tab === 'tools' && utilityTab === 'system') {
+        render();
+        if (state && systemMonitoring) void refreshSystemUsage(true);
+      }
     });
     activeTerminalHub.on('ProgramListResult', (requestId: string, result: unknown) => {
       if (terminalHub !== activeTerminalHub || requestId !== activeProgramRequestId) return;
@@ -929,7 +1097,12 @@ async function connect(session: Session, initialPairing?: PairingResponse): Prom
     });
     activeTerminalHub.onreconnecting(() => {
       if (terminalHub !== activeTerminalHub) return;
+      if (screenControl.isActive()) void screenControl.stop();
+      abortAutomaticCommand('Desktop connection interrupted. The command may still be running; the agent stopped.');
+      terminalOutputSanitizer.reset();
       session.status = 'connecting';
+      systemUsageSharing = undefined;
+      activeSystemUsageRequestId = '';
       session.connectionError = undefined;
       save();
       render();
@@ -940,9 +1113,12 @@ async function connect(session: Session, initialPairing?: PairingResponse): Prom
       session.connectionError = undefined;
       save();
       render();
+      if (tab === 'tools' && utilityTab === 'system') void checkSystemSharing();
     });
     activeTerminalHub.onclose(() => {
       if (terminalHub !== activeTerminalHub) return;
+      if (screenControl.isActive()) void screenControl.stop();
+      abortAutomaticCommand('Desktop connection closed. The command may still be running; the agent stopped.');
       session.status = 'offline';
       session.connectionError = 'The desktop connection was closed.';
       settleAllPending(new Error('The desktop connection was closed.'));
@@ -993,13 +1169,39 @@ async function connect(session: Session, initialPairing?: PairingResponse): Prom
     activeFilesHub.on('ReceiveFileChunk', (transferId: string, offset: number, data: string, isLast: boolean, errorMessage: string | null, totalSize: number) => {
       handleDownloadChunk(transferId, offset, data, isLast, errorMessage, totalSize);
     });
-    activeFilesHub.onreconnecting(() => settleAllPending(new Error('The desktop file connection is reconnecting.')));
+    activeFilesHub.onreconnecting(() => {
+      if (filesHub !== activeFilesHub) return;
+      settleAllPending(new Error('The desktop file connection is reconnecting.'));
+      if (tab === 'files') render();
+    });
+    activeFilesHub.onreconnected(() => {
+      if (filesHub !== activeFilesHub) return;
+      void activeFilesHub.invoke('BindMobileChannel', session.id).then(() => {
+        if (filesHub !== activeFilesHub) return;
+        session.connectionError = undefined;
+        if (tab === 'files') render();
+      }).catch(error => {
+        if (filesHub !== activeFilesHub) return;
+        filesHub = undefined;
+        session.connectionError = `File access could not reconnect: ${error instanceof Error ? error.message : String(error)}`;
+        void activeFilesHub.stop();
+        if (tab === 'files') render();
+      });
+    });
+    activeFilesHub.onclose(() => {
+      if (filesHub !== activeFilesHub) return;
+      filesHub = undefined;
+      settleAllPending(new Error('The desktop file connection was closed.'));
+      if (tab === 'files') render();
+    });
     try {
       await activeFilesHub.start();
       await activeFilesHub.invoke('BindMobileChannel', session.id);
       filesHub = activeFilesHub;
+      if (tab === 'files') render();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      await activeFilesHub.stop();
       session.connectionError = `Terminal is connected, but remote file access failed: ${message}`;
       appendOutput(`\n${session.connectionError}`);
       if (terminalHub === activeTerminalHub && activeTerminalHub.state === HubConnectionState.Connected) {
@@ -1099,9 +1301,22 @@ function handleDownloadChunk(
     pending.reject(new Error(`File exceeds the ${formatBytes(pending.maxBytes)} transfer limit.`));
     return;
   }
+  if (pending.totalSize !== undefined && pending.totalSize !== totalSize) {
+    window.clearTimeout(pending.timer);
+    pendingDownloads.delete(transferId);
+    pending.reject(new Error('The desktop changed the reported file size during download.'));
+    return;
+  }
   pending.totalSize = totalSize;
   try {
-    pending.chunks.set(offset, data ? decodeBase64(data) : new Uint8Array());
+    const chunk = data ? decodeBase64(data) : new Uint8Array();
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset + chunk.length > totalSize || pending.chunks.has(offset)) throw new Error('The desktop returned an invalid file chunk.');
+    pending.chunks.set(offset, chunk);
+    window.clearTimeout(pending.timer);
+    pending.timer = window.setTimeout(() => {
+      pendingDownloads.delete(transferId);
+      pending.reject(new Error('File download timed out while waiting for the desktop.'));
+    }, pending.timeoutMs);
     if (!isLast) return;
     const bytes = new Uint8Array(totalSize);
     let expectedOffset = 0;
@@ -1144,15 +1359,16 @@ async function downloadRemoteFile(path: string, expectedSize: number, maxBytes =
   if (expectedSize > maxBytes) throw new Error(`File exceeds the ${formatBytes(maxBytes)} transfer limit.`);
   const transferId = nextRequestId();
   const data = new Promise<Uint8Array>((resolve, reject) => {
+    const timeoutMs = maxBytes > MAX_AGENT_FILE_BYTES ? 120_000 : 30_000;
     const timer = window.setTimeout(() => {
       pendingDownloads.delete(transferId);
       reject(new Error('File download timed out.'));
-    }, maxBytes > MAX_AGENT_FILE_BYTES ? 120_000 : 30_000);
-    pendingDownloads.set(transferId, { resolve, reject, timer, chunks: new Map(), maxBytes });
+    }, timeoutMs);
+    pendingDownloads.set(transferId, { resolve, reject, timer, chunks: new Map(), maxBytes, timeoutMs });
   });
   try {
-    await filesHub.invoke('RequestFileDownload', session.id, transferId, path, maxBytes, 128 * 1024);
-    return await data;
+    const [, bytes] = await Promise.all([filesHub.invoke('RequestFileDownload', session.id, transferId, path, maxBytes, 128 * 1024), data]);
+    return bytes;
   } catch (error) {
     const pending = pendingDownloads.get(transferId);
     if (pending) {
@@ -1201,15 +1417,14 @@ async function uploadWorkspaceFile(path: string, content: string): Promise<void>
   if (bytes.length > MAX_AGENT_FILE_BYTES) throw new Error(`Proposed file exceeds the ${formatBytes(MAX_AGENT_FILE_BYTES)} limit.`);
   const transferId = nextRequestId();
   const requestId = nextRequestId();
-  const resultPromise = promiseWithTimeout(pendingFileResults, requestId, 'File write', 45_000);
   try {
     await filesHub.invoke('BeginFileUpload', session.id, transferId, path, bytes.length);
     const chunkSize = 64 * 1024;
     for (let offset = 0; offset < bytes.length; offset += chunkSize) {
       await filesHub.invoke('UploadFileChunk', session.id, transferId, offset, encodeBase64(bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length))));
     }
-    await filesHub.invoke('RequestCompleteFileUpload', session.id, requestId, transferId);
-    const result = await resultPromise;
+    const resultPromise = promiseWithTimeout(pendingFileResults, requestId, 'File write', 45_000);
+    const [, result] = await Promise.all([filesHub.invoke('RequestCompleteFileUpload', session.id, requestId, transferId), resultPromise]);
     if (!result.success) throw new Error(result.errorMessage || 'The desktop rejected the file change.');
   } catch (error) {
     rejectPendingResult(pendingFileResults, requestId, error instanceof Error ? error : new Error(String(error)));
@@ -1225,15 +1440,14 @@ async function uploadRemoteFile(path: string, bytes: Uint8Array): Promise<void> 
   }
   const transferId = nextRequestId();
   const requestId = nextRequestId();
-  const resultPromise = promiseWithTimeout(pendingFileResults, requestId, 'File upload', 120_000);
   try {
     await filesHub.invoke('BeginFileUpload', session.id, transferId, path, bytes.length);
     const chunkSize = 64 * 1024;
     for (let offset = 0; offset < bytes.length; offset += chunkSize) {
       await filesHub.invoke('UploadFileChunk', session.id, transferId, offset, encodeBase64(bytes.subarray(offset, Math.min(offset + chunkSize, bytes.length))));
     }
-    await filesHub.invoke('RequestCompleteFileUpload', session.id, requestId, transferId);
-    const result = await resultPromise;
+    const resultPromise = promiseWithTimeout(pendingFileResults, requestId, 'File upload', 120_000);
+    const [, result] = await Promise.all([filesHub.invoke('RequestCompleteFileUpload', session.id, requestId, transferId), resultPromise]);
     if (!result.success) throw new Error(result.errorMessage || 'The desktop rejected the file upload.');
   } catch (error) {
     rejectPendingResult(pendingFileResults, requestId, error instanceof Error ? error : new Error(String(error)));
@@ -1267,7 +1481,7 @@ async function downloadRemoteEntry(path: string): Promise<void> {
       anchor.href = url;
       anchor.download = entry.name;
       anchor.click();
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
       fileTransferStatus = `Downloaded ${entry.name}.`;
     }
   } catch (error) {
@@ -1280,7 +1494,11 @@ async function uploadSelectedRemoteFile(event: SubmitEvent): Promise<void> {
   event.preventDefault();
   const input = document.querySelector<HTMLInputElement>('#remote-upload-file');
   const file = input?.files?.[0];
-  if (!file || !browseEntries) return;
+  if (!file || !browseEntries || !browsePath) {
+    fileTransferStatus = 'File transfer error: Open a folder and choose a file to upload.';
+    render();
+    return;
+  }
   if (!file.name || file.name === '.' || file.name === '..' || /[\\/]/.test(file.name)) {
     fileTransferStatus = 'File transfer error: Choose a file with a valid name.';
     render();
@@ -1291,11 +1509,9 @@ async function uploadSelectedRemoteFile(event: SubmitEvent): Promise<void> {
     render();
     return;
   }
-  const directory = browsePath
-    ? normalizeAbsolutePath(browsePath)
-    : { prefix: '/', segments: [], windows: false };
+  const directory = normalizeAbsolutePath(browsePath);
   const targetPath = formatPath({ ...directory, segments: [...directory.segments, file.name] });
-  const exists = browseEntries.some(entry => entry.name === file.name && !entry.isDirectory);
+  const exists = browseEntries.some(entry => !entry.isDirectory && (directory.windows ? entry.name.toLowerCase() === file.name.toLowerCase() : entry.name === file.name));
   if (exists && !window.confirm(`A file named "${file.name}" already exists in this folder. Replace it?`)) return;
   fileTransferStatus = `Uploading ${file.name}…`;
   render();
@@ -1309,53 +1525,52 @@ async function uploadSelectedRemoteFile(event: SubmitEvent): Promise<void> {
   render();
 }
 
-async function refreshSystemUsage(): Promise<void> {
+async function refreshSystemUsage(automatic = false): Promise<void> {
   const session = current();
-  if (!session || !terminalHub || terminalHub.state !== HubConnectionState.Connected) return;
+  if (!session || !terminalHub || terminalHub.state !== HubConnectionState.Connected || activeSystemUsageRequestId || systemUsageSharing === false) return;
   const requestId = nextRequestId();
   activeSystemUsageRequestId = requestId;
-  systemUsageStatus = 'Requesting a system usage report…';
-  render();
+  if (!automatic) systemUsageStatus = 'Requesting a system usage report…';
+  updateSystemReport();
   try {
     await terminalHub.invoke('RequestSystemUsage', session.id);
     window.setTimeout(() => {
       if (activeSystemUsageRequestId !== requestId) return;
       activeSystemUsageRequestId = '';
       systemUsageStatus = 'System usage error: The desktop did not return a report.';
-      if (tab === 'tools' && utilityTab === 'system') render();
+      if (tab === 'tools' && utilityTab === 'system') updateSystemReport();
     }, 15_000);
   } catch (error) {
+    if (activeSystemUsageRequestId !== requestId) return;
     activeSystemUsageRequestId = '';
     systemUsageStatus = `System usage error: ${error instanceof Error ? error.message : String(error)}`;
-    render();
+    updateSystemReport();
   }
 }
 
-async function setSystemUsageSharing(enabled: boolean): Promise<void> {
+async function checkSystemSharing(): Promise<void> {
   const session = current();
   if (!session || !terminalHub || terminalHub.state !== HubConnectionState.Connected) return;
-  const previousState = systemUsageSharing;
-  const generation = ++systemUsageSharingRequestGeneration;
-  systemUsageSharing = enabled;
-  systemUsageSharingPending = enabled;
-  systemUsageStatus = enabled ? 'Asking the desktop to start live updates…' : 'Asking the desktop to stop live updates…';
-  render();
+  const generation = ++systemSharingCheckGeneration;
   try {
-    await terminalHub.invoke('RequestSystemUsageSharing', session.id, enabled);
+    await terminalHub.invoke('RequestSystemUsageSharing', session.id);
     window.setTimeout(() => {
-      if (systemUsageSharingRequestGeneration !== generation || systemUsageSharingPending !== enabled) return;
-      systemUsageSharingPending = undefined;
-      systemUsageSharing = previousState;
-      systemUsageStatus = `System usage error: The desktop did not confirm that live updates were ${enabled ? 'started' : 'stopped'}.`;
-      if (tab === 'tools' && utilityTab === 'system') render();
+      if (systemSharingCheckGeneration !== generation || systemUsageSharing !== undefined) return;
+      systemUsageStatus = 'System usage error: The desktop did not report its sharing setting.';
+      updateSystemReport();
     }, 12_000);
   } catch (error) {
-    systemUsageSharingPending = undefined;
-    systemUsageSharing = previousState;
+    if (systemSharingCheckGeneration !== generation) return;
     systemUsageStatus = `System usage error: ${error instanceof Error ? error.message : String(error)}`;
-    render();
+    updateSystemReport();
   }
 }
+
+window.setInterval(() => {
+  if (tab !== 'tools' || utilityTab !== 'system' || document.hidden) return;
+  updateSystemClock();
+  if (systemMonitoring && systemUsageSharing === true && Date.now() - systemUsageReceivedAt >= 5_000) void refreshSystemUsage(true);
+}, 1_000);
 
 async function refreshPrograms(): Promise<void> {
   const session = current();
@@ -1520,11 +1735,186 @@ function formatBytes(bytes: number): string {
   return `${Math.round(bytes / 1024)} KiB`;
 }
 
+async function stopVoiceInput(): Promise<void> {
+  voiceGeneration += 1;
+  voiceListening = false;
+  if (Capacitor.isNativePlatform()) await voiceConversation.cancelListening().catch(() => undefined);
+}
+
+async function startVoiceInput(): Promise<void> {
+  if (!Capacitor.isNativePlatform() || agentRunning) return;
+  if (voiceListening) {
+    await stopVoiceInput();
+    voiceStatus = 'Listening stopped.';
+    if (tab === 'agent') render();
+    return;
+  }
+  const generation = ++voiceGeneration;
+  const sessionId = current()?.id;
+  voiceListening = true;
+  voiceStatus = 'Listening… Speak now, then review the text.';
+  render();
+  try {
+    await voiceConversation.stopSpeaking();
+    if (generation !== voiceGeneration) return;
+    const result = await voiceConversation.listen({ language: store.voiceLanguage || undefined });
+    if (generation !== voiceGeneration || current()?.id !== sessionId || tab !== 'agent') return;
+    const transcript = result.text.trim();
+    agentDraft = [agentDraft.trim(), transcript].filter(Boolean).join(' ').slice(0, 5000);
+    voiceStatus = 'Voice input added. Review the message before sending.';
+  } catch (error) {
+    if (generation !== voiceGeneration) return;
+    voiceStatus = error instanceof Error ? error.message : String(error);
+  } finally {
+    if (generation === voiceGeneration) {
+      voiceListening = false;
+      if (tab === 'agent') render();
+    }
+  }
+}
+
+async function speakAgentMessage(text: string): Promise<void> {
+  if (!Capacitor.isNativePlatform() || !text.trim()) return;
+  if (voiceListening) await stopVoiceInput();
+  voiceStatus = text.length > 4000 ? 'Reading the first part of this message aloud.' : 'Playing agent reply.';
+  const hint = document.querySelector<HTMLElement>('.voice-hint');
+  if (hint) hint.textContent = voiceStatus;
+  try {
+    await voiceConversation.speak({ text });
+    voiceStatus = 'Audio finished.';
+  } catch (error) {
+    voiceStatus = error instanceof Error ? error.message : String(error);
+  }
+  const currentHint = document.querySelector<HTMLElement>('.voice-hint');
+  if (currentHint) currentHint.textContent = voiceStatus;
+}
+
+function stopVoiceMode(message = 'Voice conversation stopped.'): void {
+  voiceModeGeneration += 1;
+  voiceMode = false;
+  voiceListening = false;
+  voiceSpeaking = false;
+  voiceInterruptRequested = false;
+  voiceStatus = message;
+  if (Capacitor.isNativePlatform()) {
+    void voiceConversation.cancelListening().catch(() => undefined);
+    void voiceConversation.stopSpeaking().catch(() => undefined);
+  }
+  if (tab === 'agent') render();
+}
+
+async function playVoiceReply(reply: string, active: () => boolean): Promise<boolean | { transcript: string }> {
+  voiceSpeaking = true;
+  voiceInterruptRequested = false;
+  voiceStatus = reply.length > 4000 ? 'Speaking the first part of the reply…' : 'Speaking the reply…';
+  render();
+  const playback = voiceConversation.speak({ text: reply }).then(
+    value => ({ kind: 'playback' as const, value }),
+    error => ({ kind: 'playback-error' as const, error })
+  );
+  let headset = false;
+  try { headset = (await voiceConversation.canInterruptByVoice()).available; } catch { /* Button interruption remains available. */ }
+  if (!active()) return false;
+  if (headset) {
+    voiceStatus = 'Speaking. You can interrupt by speaking with wired headphones connected.';
+    render();
+  } else {
+    voiceStatus = 'Speaking. Connect wired headphones for automatic voice interruption.';
+    render();
+  }
+  try {
+    while (headset && active()) {
+      const recognition = voiceConversation.listen({ continuous: true, interruptSpeech: true, language: store.voiceLanguage || undefined }).then(
+        value => ({ kind: 'recognition' as const, value }),
+        error => ({ kind: 'recognition-error' as const, error })
+      );
+      const result = await Promise.race([playback, recognition]);
+      if (!active()) return false;
+      if (result.kind === 'recognition') {
+        const transcript = result.value.text.trim();
+        if (transcript) {
+          await voiceConversation.stopSpeaking();
+          await playback;
+          return { transcript };
+        }
+        await new Promise<void>(resolve => window.setTimeout(resolve, 300));
+        continue;
+      }
+      if (result.kind === 'recognition-error') {
+        headset = false;
+        voiceStatus = 'Automatic interruption unavailable. Use Interrupt and speak.';
+        render();
+        break;
+      }
+      if (result.kind === 'playback-error') {
+        await voiceConversation.cancelListening().catch(() => undefined);
+        await recognition;
+        throw result.error;
+      }
+      if (result.value.interrupted) {
+        const heard = await recognition;
+        if (heard.kind === 'recognition-error') throw heard.error;
+        return { transcript: heard.value.text };
+      }
+      await voiceConversation.cancelListening().catch(() => undefined);
+      await recognition;
+      return result.value.completed || voiceInterruptRequested;
+    }
+    const result = await playback;
+    if (result.kind === 'playback-error') throw result.error;
+    return result.value.completed || voiceInterruptRequested;
+  } finally {
+    voiceSpeaking = false;
+    voiceInterruptRequested = false;
+  }
+}
+
+async function runVoiceConversation(): Promise<void> {
+  if (voiceMode) { stopVoiceMode(agentRunning ? 'Voice conversation stopped. The current task continues.' : undefined); return; }
+  if (!Capacitor.isNativePlatform() || agentRunning || voiceListening) return;
+  if (!agentConsent) {
+    voiceStatus = 'Allow sharing with the AI provider before starting voice conversation.';
+    render();
+    return;
+  }
+  const sessionId = current()?.id;
+  if (!sessionId) return;
+  const generation = ++voiceModeGeneration;
+  const activeConversation = () => voiceMode && generation === voiceModeGeneration && current()?.id === sessionId && tab === 'agent';
+  voiceMode = true;
+  try {
+    await voiceConversation.stopSpeaking();
+    await runVoiceTurns({
+      active: activeConversation,
+      visible: () => !document.hidden,
+      listen: async () => {
+        voiceListening = true;
+        voiceStatus = 'Listening… Speak your message.';
+        render();
+        const result = await voiceConversation.listen({ continuous: true, language: store.voiceLanguage || undefined });
+        voiceListening = false;
+        return result.text;
+      },
+      submit: async transcript => {
+        voiceStatus = 'Sending your message…';
+        render();
+        return startCodingTask(undefined, transcript, activeConversation);
+      },
+      speak: reply => playVoiceReply(reply, activeConversation),
+      // Let the speaker settle before opening the microphone again.
+      wait: () => new Promise<void>(resolve => window.setTimeout(resolve, 1000))
+    });
+  } catch (error) {
+    if (activeConversation()) stopVoiceMode(error instanceof Error ? error.message : String(error));
+  }
+}
+
 function addConversation(role: ChatEntry['role'], text: string): void {
   aiConversation.push({ role, text });
   aiConversation = aiConversation.slice(-30);
-  if (tab === 'agent' || agentRunning) {
-    tab = 'agent';
+  const sessionId = current()?.id;
+  if (sessionId) aiConversationBySession.set(sessionId, aiConversation);
+  if (tab === 'agent') {
     render();
     if (agentRunning) scrollToAgentActivity();
   }
@@ -1540,17 +1930,125 @@ function setPendingAction(action: PendingAction): void {
 
 function directoryText(listing: DirectoryListing, workspace: string, requestedPath: string): string {
   if (listing.errorMessage) throw new Error(listing.errorMessage);
-  const entries = (listing.entries || []).slice(0, 300).map(entry => ({
+  const allEntries = (listing.entries || []).slice(0, 300).map(entry => ({
     name: entry.name,
     path: workspaceRelativePath(workspace, entry.path),
     type: entry.isDirectory ? 'directory' : 'file',
     size: entry.size
   }));
-  return JSON.stringify({ path: requestedPath || '.', entries, truncated: (listing.entries?.length || 0) > 300 });
+  let truncated = (listing.entries?.length || 0) > allEntries.length;
+  let result = JSON.stringify({ path: requestedPath || '.', entries: allEntries, truncated });
+  while (result.length > 12_000 && allEntries.length) {
+    allEntries.pop();
+    truncated = true;
+    result = JSON.stringify({ path: requestedPath || '.', entries: allEntries, truncated });
+  }
+  return result;
 }
 
-async function executeAgentTool(name: string, args: Record<string, unknown>): Promise<string> {
-  if (!agentRunning) throw new Error('The agent was stopped.');
+async function searchWorkspace(workspace: string, query: string, mode: string, relativePath: string): Promise<string> {
+  const normalizedQuery = query.trim().toLocaleLowerCase();
+  if (!normalizedQuery) throw new Error('Enter text to search for.');
+  if (!['filename', 'content', 'both'].includes(mode)) throw new Error('Search mode must be filename, content, or both.');
+
+  const skippedDirectories = new Set(['.git', '.ssh', '.aws', '.azure', '.gnupg', '.kube', '.docker', 'node_modules', '.gradle', 'dist', 'build', 'out', 'coverage', '.next', 'vendor']);
+  const searchableExtensions = new Set(['.c', '.cc', '.cpp', '.cs', '.css', '.go', '.h', '.hpp', '.html', '.java', '.js', '.jsx', '.json', '.kt', '.md', '.mjs', '.py', '.rs', '.scss', '.sh', '.sql', '.svelte', '.toml', '.ts', '.tsx', '.txt', '.vue', '.xml', '.yaml', '.yml']);
+  const root = resolveWorkspacePath(workspace, relativePath || '.');
+  const folders = [root];
+  const visited = new Set<string>();
+  const results: Array<{ path: string; line?: number; text?: string }> = [];
+  let directoriesVisited = 0;
+  let filesVisited = 0;
+  let contentBytesRead = 0;
+  let contentFilesSkipped = 0;
+  let truncated = false;
+  const searchNames = mode === 'filename' || mode === 'both';
+  const searchContent = mode === 'content' || mode === 'both';
+
+  while (folders.length && directoriesVisited < 40 && filesVisited < 400 && results.length < MAX_WORKSPACE_SEARCH_RESULTS) {
+    if (!agentRunning) throw new Error('The agent was stopped.');
+    const folder = folders.shift()!;
+    const folderKey = folder.toLocaleLowerCase();
+    if (visited.has(folderKey)) continue;
+    visited.add(folderKey);
+    directoriesVisited += 1;
+
+    const listing = await requestDirectory(folder);
+    if (listing.errorMessage) throw new Error(listing.errorMessage);
+    for (const entry of listing.entries || []) {
+      if (filesVisited >= 400 || results.length >= MAX_WORKSPACE_SEARCH_RESULTS) {
+        truncated = true;
+        break;
+      }
+      const path = workspaceRelativePath(workspace, entry.path);
+      const parts = path.split('/');
+      if (parts.some(part => skippedDirectories.has(part.toLocaleLowerCase()))) continue;
+      if (entry.isDirectory) {
+        folders.push(entry.path);
+        continue;
+      }
+      filesVisited += 1;
+      try {
+        assertWorkspaceFileIsNotSensitive(path);
+      } catch {
+        continue;
+      }
+
+      if (searchNames && entry.name.toLocaleLowerCase().includes(normalizedQuery)) {
+        results.push({ path });
+        if (results.length >= MAX_WORKSPACE_SEARCH_RESULTS) {
+          truncated = true;
+          break;
+        }
+      }
+      if (!searchContent || !searchableExtensions.has(entry.name.slice(entry.name.lastIndexOf('.')).toLocaleLowerCase()) || entry.size <= 0) {
+        continue;
+      }
+      if (entry.size > 64 * 1024 || contentBytesRead + entry.size > 1024 * 1024) {
+        contentFilesSkipped += 1;
+        truncated = true;
+        continue;
+      }
+
+      contentBytesRead += entry.size;
+      const content = decodeText(await downloadRemoteFile(entry.path, entry.size));
+      const lines = content.split(/\r?\n/);
+      for (let index = 0; index < lines.length; index += 1) {
+        if (!lines[index].toLocaleLowerCase().includes(normalizedQuery)) continue;
+        results.push({
+          path,
+          line: index + 1,
+          text: lines[index].length > 300 ? `${lines[index].slice(0, 300)}…` : lines[index]
+        });
+        if (results.length >= MAX_WORKSPACE_SEARCH_RESULTS) {
+          truncated = true;
+          break;
+        }
+      }
+    }
+  }
+
+  if (folders.length || directoriesVisited >= 40 || filesVisited >= 400 || contentBytesRead >= 1024 * 1024) truncated = true;
+  let result = JSON.stringify({ query, mode, results, truncated, contentFilesSkipped });
+  while (result.length > 12_000 && results.length) {
+    results.pop();
+    truncated = true;
+    result = JSON.stringify({ query, mode, results, truncated, contentFilesSkipped });
+  }
+  return result;
+}
+
+function recentAgentContext(): string {
+  const entries = aiConversation
+    .filter(entry => entry.role === 'user' || entry.role === 'assistant')
+    .slice(-12)
+    .map(entry => `${entry.role === 'user' ? 'User' : 'Assistant'}: ${entry.text}`);
+  const context = entries.join('\n\n');
+  return context.length > 12_000 ? `[Earlier context omitted]\n${context.slice(-12_000)}` : context;
+}
+
+async function executeAgentTool(name: string, args: Record<string, unknown>, automatic: boolean, allowed: () => boolean): Promise<string> {
+  if (!allowed()) throw new Error('The agent was stopped.');
   if (name === 'play_youtube_music') {
     const query = requireString(args, 'query', 300).replace(/[\r\n\x00]/g, ' ').trim();
     if (!query) throw new Error('Enter a song, artist, or music search to play on YouTube.');
@@ -1563,6 +2061,7 @@ async function executeAgentTool(name: string, args: Record<string, unknown>): Pr
     const command = /windows/i.test(session.os)
       ? `powershell.exe -NoProfile -Command "& { $ErrorActionPreference = 'Stop'; $searchUrl = ${psQuote(searchUrl.toString())}; if (Get-Command yt-dlp -ErrorAction SilentlyContinue) { $videoId = (yt-dlp --get-id --no-warnings --no-playlist ${psQuote(`ytsearch1:${query}`)} | Select-Object -First 1); if ($videoId) { $videoId = $videoId.Trim() } } else { $html = (Invoke-WebRequest -UseBasicParsing -Uri $searchUrl).Content; $match = [regex]::Match($html, '"videoId":"([A-Za-z0-9_-]{11})"'); $videoId = $match.Groups[1].Value }; if ($videoId -match '^[A-Za-z0-9_-]{11}$') { Start-Process ('https://www.youtube.com/watch?v=' + $videoId + '&autoplay=1') } else { throw 'Could not resolve a YouTube video from the search results.' } }"`
       : `if command -v yt-dlp >/dev/null 2>&1; then video_id=$(yt-dlp --get-id --no-warnings --no-playlist ${shellQuote(`ytsearch1:${query}`)} 2>/dev/null | head -n 1); else video_id=$(curl -fsSL --compressed --max-time 15 -A 'Mozilla/5.0' ${shellQuote(searchUrl.toString())} | grep -oE '"videoId":"[A-Za-z0-9_-]{11}"' | head -n 1 | cut -d '"' -f 4); fi; if printf '%s' "$video_id" | grep -qE '^[A-Za-z0-9_-]{11}$'; then ${/mac|darwin/i.test(session.os) ? 'open' : 'xdg-open'} "https://www.youtube.com/watch?v=$video_id&autoplay=1"; else printf '%s\\n' 'Could not resolve a YouTube video. Check network access or try again.' >&2; exit 1; fi`;
+    if (automatic) return executeAutomaticCommand(command, `Find and open the top YouTube match: ${query}`, allowed);
     return await new Promise<string>((resolve, reject) => {
       try {
         setPendingAction({
@@ -1576,6 +2075,15 @@ async function executeAgentTool(name: string, args: Record<string, unknown>): Pr
       }
     });
   }
+  if (name === 'run_command') {
+    const command = requireString(args, 'command', MAX_COMMAND_CHARS).trim();
+    const reason = requireString(args, 'reason', 1000).trim();
+    if (!command || /[\r\n\x00]/.test(command)) throw new Error('Commands must be a single non-empty line.');
+    if (automatic) return executeAutomaticCommand(command, reason, allowed);
+    return await new Promise<string>((resolve, reject) => {
+      try { setPendingAction({ kind: 'command', command, reason, resolve }); } catch (error) { reject(error); }
+    });
+  }
   const workspace = requireWorkspace();
   if (name === 'list_directory') {
     const relative = requireString(args, 'path', 1000) || '.';
@@ -1583,12 +2091,35 @@ async function executeAgentTool(name: string, args: Record<string, unknown>): Pr
     const listing = await requestDirectory(absolute);
     return directoryText(listing, workspace, relative);
   }
+  if (name === 'search_workspace') {
+    const query = requireString(args, 'query', 200);
+    const mode = requireString(args, 'mode', 20);
+    const relative = requireString(args, 'path', 1000) || '.';
+    return await searchWorkspace(workspace, query, mode, relative);
+  }
   if (name === 'read_file') {
     const relative = requireString(args, 'path', 1000);
     assertWorkspaceFileIsNotSensitive(relative);
     const { entry, content } = await readWorkspaceFile(relative);
-    if (content.length > 40_000) {
-      return `File is ${formatBytes(entry.size)}. It is larger than the 40 KiB model context limit; no content was returned and it cannot be edited by this agent.`;
+    const startLine = args.start_line;
+    const requestedLineCount = args.line_count;
+    if (startLine !== undefined || requestedLineCount !== undefined) {
+      if (!Number.isSafeInteger(startLine) || (startLine as number) < 1) throw new Error('start_line must be a positive 1-based line number.');
+      if (requestedLineCount !== undefined && (!Number.isSafeInteger(requestedLineCount) || (requestedLineCount as number) < 1 || (requestedLineCount as number) > 100)) {
+        throw new Error('line_count must be between 1 and 100.');
+      }
+      const lines = content.split(/\r?\n/);
+      const first = startLine as number;
+      if (first > lines.length) throw new Error(`start_line is past the end of this ${lines.length}-line file.`);
+      const count = (requestedLineCount as number | undefined) ?? 100;
+      let excerpt = lines.slice(first - 1, first - 1 + count)
+        .map((line, index) => `${first + index}: ${line.length > 1000 ? `${line.slice(0, 1000)}…` : line}`)
+        .join('\n');
+      if (excerpt.length > 12_000) excerpt = `${excerpt.slice(0, 12_000)}\n[Excerpt truncated; request fewer lines.]`;
+      return `Lines ${first}-${Math.min(first + count - 1, lines.length)} of ${lines.length} in ${relative}:\n${excerpt}`;
+    }
+    if (content.length > 12_000) {
+      return `File is ${formatBytes(entry.size)}. It exceeds the tool context limit; no content was returned. Use start_line and line_count to read a relevant section.`;
     }
     return content;
   }
@@ -1616,8 +2147,15 @@ async function executeAgentTool(name: string, args: Record<string, unknown>): Pr
       const conflict = listing.entries?.some(item => item.name === name);
       if (conflict) throw new Error('A file already exists at that path. Read it before proposing an edit.');
     }
-    if (!agentRunning) throw new Error('The agent was stopped before the file change could be proposed.');
+    if (!allowed()) throw new Error('The agent was stopped before the file change could be applied.');
     if (oldContent === proposed) return 'No change was needed; the proposed content matches the current file.';
+    if (automatic) {
+      addConversation('status', `Applying file change automatically: ${relative} — ${summary}`);
+      if (!allowed()) throw new Error('The agent was stopped before the file change could be applied.');
+      await uploadWorkspaceFile(absolute, proposed);
+      addConversation('status', `Applied file change: ${relative}`);
+      return `Applied the file change to ${relative}.`;
+    }
     return await new Promise<string>((resolve, reject) => {
       try {
         setPendingAction({ kind: 'file', path: absolute, summary, oldContent, newContent: proposed, resolve });
@@ -1626,42 +2164,27 @@ async function executeAgentTool(name: string, args: Record<string, unknown>): Pr
       }
     });
   }
-  if (name === 'run_command') {
-    const command = requireString(args, 'command', MAX_COMMAND_CHARS).trim();
-    const reason = requireString(args, 'reason', 1000).trim();
-    if (!command || /[\r\n\x00]/.test(command)) throw new Error('Commands must be a single non-empty line.');
-    return await new Promise<string>((resolve, reject) => {
-      try {
-        setPendingAction({ kind: 'command', command, reason, resolve });
-      } catch (error) {
-        reject(error);
-      }
-    });
-  }
   throw new Error(`Unsupported agent tool: ${name}`);
 }
 
-async function startCodingTask(event: SubmitEvent): Promise<void> {
-  event.preventDefault();
+async function startCodingTask(event?: SubmitEvent, spokenTask?: string, stillActive: () => boolean = () => true): Promise<string | undefined> {
+  event?.preventDefault();
   const session = current();
   const taskInput = document.querySelector<HTMLTextAreaElement>('#agent-task');
   const consent = document.querySelector<HTMLInputElement>('#ai-data-consent');
-  if (!session || !taskInput || agentRunning) return;
-  const task = taskInput.value.trim();
+  if (!session || !taskInput || agentRunning || voiceListening) return;
+  const task = (spokenTask ?? taskInput.value).trim();
   if (!task) {
     addConversation('status', 'Enter a task for the agent first.');
-    taskInput.focus();
+    document.querySelector<HTMLTextAreaElement>('#agent-task')?.focus();
     return;
   }
   if (!consent?.checked) {
     addConversation('status', 'Confirm that the task, selected source files, and terminal output may be sent to your AI provider.');
     return;
   }
-  if (session.status !== 'online' || !terminalHub || terminalHub.state !== HubConnectionState.Connected) {
-    addConversation('status', 'The desktop terminal is offline. Reconnect the desktop before starting an agent task.');
-    return;
-  }
-  const workspace = session.workspacePath?.trim() ? requireWorkspace() : '';
+  const desktopConnected = Boolean(session.status === 'online' && terminalHub && terminalHub.state === HubConnectionState.Connected);
+  const workspace = desktopConnected && session.workspacePath?.trim() ? requireWorkspace() : '';
   try {
     const keyStatus = await aiProvider.hasApiKey();
     aiKeyConfigured = keyStatus.configured;
@@ -1672,14 +2195,20 @@ async function startCodingTask(event: SubmitEvent): Promise<void> {
     return;
   }
 
+  if (current()?.id !== session.id || agentRunning || !stillActive()) return;
+
   const generation = ++agentGeneration;
+  const recentContext = recentAgentContext();
+  const automaticActions = store.autoAgentActions !== false;
+  if (spokenTask === undefined) agentDraft = '';
   agentRunning = true;
   agentProgressText = 'Preparing the first request to your AI provider.';
   agentStartedAt = Date.now();
   agentElapsedTimer = window.setInterval(updateAgentElapsed, 1000);
   addConversation('user', task);
-  addConversation('status', `${workspace ? `Working in ${workspace}` : 'Working without a project workspace'}. Each proposed command and file change will wait for your approval.`);
+  addConversation('status', desktopConnected ? `${workspace ? `Working in ${workspace}` : 'Working without a project workspace'}. ${automaticActions ? 'Automatic desktop actions are on.' : 'Commands and file changes need approval.'}` : 'Desktop is offline. You can chat; reconnect to use desktop tools.');
   render();
+  let lastReply = '';
   try {
     await runCodingAgent(
       task,
@@ -1687,15 +2216,22 @@ async function startCodingTask(event: SubmitEvent): Promise<void> {
       session.os,
       { protocol: store.aiProtocol, baseUrl: store.aiBaseUrl, model: store.aiModel },
       request => aiProvider.completeChat(request),
-      executeAgentTool,
+      (name, args) => desktopConnected ? executeAgentTool(name, args, automaticActions, () => agentRunning && generation === agentGeneration && current()?.id === session.id) : Promise.reject(new Error('Reconnect the desktop before using desktop tools.')),
       message => {
         agentProgressText = message;
         addConversation('status', message);
       },
-      content => addConversation('assistant', content),
-      () => generation !== agentGeneration
+      content => { lastReply = content; addConversation('assistant', content); },
+      () => generation !== agentGeneration,
+      recentContext,
+      desktopConnected,
+      automaticActions
     );
-    if (generation === agentGeneration) addConversation('status', 'Agent finished this task.');
+    if (generation === agentGeneration) {
+      addConversation('status', 'Agent finished this task.');
+      if (spokenTask === undefined && voiceReplies && lastReply && tab === 'agent' && !document.hidden) void speakAgentMessage(lastReply);
+      return lastReply;
+    }
   } catch (error) {
     if (generation === agentGeneration) addConversation('status', `Agent stopped with an error: ${error instanceof Error ? error.message : String(error)}`);
   } finally {
@@ -1755,11 +2291,14 @@ function finishRunningCommand(interrupted: boolean): void {
   const run = runningCommand;
   if (!run) return;
   runningCommand = undefined;
+  if (run.timer !== undefined) window.clearTimeout(run.timer);
   run.resolve(`${interrupted ? 'Command interrupted by the user.' : 'The user marked the command complete.'}\nCaptured terminal output:\n${run.output.slice(-20_000) || '(no output)'}`);
   render();
 }
 
 async function stopAgent(): Promise<void> {
+  if (voiceMode) stopVoiceMode();
+  if (Capacitor.isNativePlatform()) void voiceConversation.stopSpeaking().catch(() => undefined);
   agentGeneration += 1;
   agentRunning = false;
   clearAgentProgress();
@@ -1781,6 +2320,10 @@ async function stopAgent(): Promise<void> {
 }
 
 async function returnHome(): Promise<void> {
+  if (screenControl.isActive()) await screenControl.stop();
+  if (voiceMode) stopVoiceMode();
+  if (voiceListening) await stopVoiceInput();
+  if (Capacitor.isNativePlatform()) void voiceConversation.stopSpeaking().catch(() => undefined);
   if (agentRunning || pendingAction || runningCommand) await stopAgent();
   active = '';
   location.hash = '';
@@ -1788,13 +2331,22 @@ async function returnHome(): Promise<void> {
 }
 
 async function openSession(id: string): Promise<void> {
+  if (screenControl.isActive()) await screenControl.stop();
+  if (voiceMode) stopVoiceMode();
+  if (voiceListening) await stopVoiceInput();
+  if (Capacitor.isNativePlatform()) void voiceConversation.stopSpeaking().catch(() => undefined);
   if (agentRunning || pendingAction || runningCommand) await stopAgent();
   active = id;
+  const previousSessionId = store.activeSessionId;
+  if (previousSessionId !== id) { agentDraft = ''; voiceStatus = ''; }
+  if (previousSessionId && previousSessionId !== id && aiConversation.length) {
+    aiConversationBySession.set(previousSessionId, aiConversation);
+  }
   store.activeSessionId = id;
   save();
   tab = 'terminal';
   terminalFollowOutput = true;
-  aiConversation = [];
+  aiConversation = [...(aiConversationBySession.get(id) || [])];
   browsePath = '';
   browseEntries = undefined;
   browseError = '';
@@ -1809,11 +2361,11 @@ async function openSession(id: string): Promise<void> {
   systemUsage = undefined;
   systemUsageReceivedAt = 0;
   activeSystemUsageRequestId = '';
-  systemUsageSharing = false;
-  systemUsageSharingPending = undefined;
-  systemUsageSharingRequestGeneration += 1;
+  systemUsageSharing = undefined;
+  systemSharingCheckGeneration += 1;
+  systemMonitoring = true;
+  systemHistory = [];
   clipboardRequestGeneration = 0;
-  systemUsageSharing = false;
   systemUsageStatus = '';
   programItems = undefined;
   programStatus = '';
@@ -1832,6 +2384,10 @@ async function openSession(id: string): Promise<void> {
 }
 
 async function leaveSession(): Promise<void> {
+  if (screenControl.isActive()) await screenControl.stop();
+  if (voiceMode) stopVoiceMode();
+  if (voiceListening) await stopVoiceInput();
+  if (Capacitor.isNativePlatform()) void voiceConversation.stopSpeaking().catch(() => undefined);
   if (agentRunning || pendingAction || runningCommand) await stopAgent();
   await clipboardHub?.stop();
   await terminalHub?.stop();
@@ -1951,6 +2507,12 @@ function bind(): void {
       } else if (action === 'leave') {
         void leaveSession().catch(error => console.error('Unable to leave session', error));
       } else if (action === 'tab') {
+        if (tab === 'screen' && element.dataset.tab !== 'screen' && screenControl.isActive()) void screenControl.stop();
+        if (tab === 'agent' && element.dataset.tab !== 'agent') {
+          if (voiceMode) stopVoiceMode();
+          if (voiceListening) void stopVoiceInput();
+          if (Capacitor.isNativePlatform()) void voiceConversation.stopSpeaking().catch(() => undefined);
+        }
         tab = element.dataset.tab as Tab;
         render();
         if (tab === 'files' && browseEntries === undefined && !browseLoading &&
@@ -1958,15 +2520,61 @@ function bind(): void {
           const session = current();
           void browseDirectory(session?.workspacePath || '');
         }
-        if (tab === 'tools' && utilityTab === 'system' && systemUsage === undefined) void refreshSystemUsage();
+        if (tab === 'tools' && utilityTab === 'system') void checkSystemSharing();
         if (tab === 'tools' && utilityTab === 'programs' && programItems === undefined) void refreshPrograms();
       } else if (action === 'tool-tab') {
         utilityTab = element.dataset.toolTab as UtilityTab;
         render();
-        if (utilityTab === 'system' && systemUsage === undefined) void refreshSystemUsage();
+        if (utilityTab === 'system') void checkSystemSharing();
         if (utilityTab === 'programs' && programItems === undefined) void refreshPrograms();
+      } else if (action === 'screen-toggle') {
+        const session = current();
+        if (screenControl.isActive()) void screenControl.stop();
+        else if (session && session.status === 'online' && sessionToken) {
+          const sessionId = session.id;
+          void screenControl.start(normalizeRelayUrl(session.serverUrl || store.serverUrl), sessionId, () => sessionToken,
+            () => tab === 'screen' && current()?.id === sessionId && !document.hidden);
+        }
+      } else if (action === 'clear-agent-context') {
+        if (!agentRunning) {
+          aiConversation = [];
+          const sessionId = current()?.id;
+          if (sessionId) aiConversationBySession.delete(sessionId);
+          render();
+        }
+      } else if (action === 'voice-listen') {
+        void startVoiceInput();
+      } else if (action === 'agent-auto') {
+        if (!agentRunning) {
+          store.autoAgentActions = store.autoAgentActions === false;
+          save();
+          render();
+        }
+      } else if (action === 'voice-mode') {
+        void runVoiceConversation();
+      } else if (action === 'voice-interrupt') {
+        if (voiceMode && voiceSpeaking) {
+          voiceInterruptRequested = true;
+          voiceStatus = 'Stopping reply so you can speak…';
+          void voiceConversation.stopSpeaking().catch(() => undefined);
+        }
+      } else if (action === 'voice-replies') {
+        voiceReplies = !voiceReplies;
+        if (!voiceReplies) void voiceConversation.stopSpeaking().catch(() => undefined);
+        voiceStatus = voiceReplies ? 'Spoken replies are on.' : 'Spoken replies are off.';
+        render();
+      } else if (action === 'voice-stop-speech') {
+        void voiceConversation.stopSpeaking().catch(() => undefined);
+        voiceStatus = 'Audio stopped.';
+        const hint = document.querySelector<HTMLElement>('.voice-hint');
+        if (hint) hint.textContent = voiceStatus;
+      } else if (action === 'speak-message') {
+        const index = Number(element.dataset.index);
+        const entry = aiConversation[index];
+        if (entry?.role === 'assistant') void speakAgentMessage(entry.text);
       } else if (action === 'clear') {
         output = '';
+        terminalOutputSanitizer.reset();
         terminalFollowOutput = true;
         render();
       } else if (action === 'terminal-bottom') {
@@ -2059,8 +2667,11 @@ function bind(): void {
         })();
       } else if (action === 'system-refresh') {
         void refreshSystemUsage();
-      } else if (action === 'system-sharing') {
-        void setSystemUsageSharing(element.dataset.enabled !== 'true');
+      } else if (action === 'system-monitor') {
+        systemMonitoring = !systemMonitoring;
+        render();
+        if (systemMonitoring && systemUsageSharing === true) void refreshSystemUsage(true);
+        else if (systemMonitoring && systemUsageSharing === undefined) void checkSystemSharing();
       } else if (action === 'program-refresh') {
         void refreshPrograms();
       } else if (action === 'program-start') {
@@ -2185,6 +2796,19 @@ function bind(): void {
   if (terminalOutput && terminalFollowOutput) terminalOutput.scrollTop = terminalOutput.scrollHeight;
   document.querySelector<HTMLFormElement>('#agent-form')?.addEventListener('submit', event => {
     void startCodingTask(event);
+  });
+  document.querySelector<HTMLTextAreaElement>('#agent-task')?.addEventListener('input', event => {
+    agentDraft = (event.currentTarget as HTMLTextAreaElement).value;
+  });
+  document.querySelector<HTMLInputElement>('#ai-data-consent')?.addEventListener('change', event => {
+    agentConsent = (event.currentTarget as HTMLInputElement).checked;
+    store.aiDataConsent = agentConsent;
+    save();
+  });
+  document.querySelector<HTMLSelectElement>('#voice-language')?.addEventListener('change', event => {
+    const language = (event.currentTarget as HTMLSelectElement).value;
+    store.voiceLanguage = ['hi-IN', 'en-IN'].includes(language) ? language : '';
+    save();
   });
   document.querySelector<HTMLFormElement>('#remote-path-form')?.addEventListener('submit', event => {
     event.preventDefault();
@@ -2313,6 +2937,9 @@ window.onhashchange = () => {
     addConversation('status', 'Stop the coding task before switching sessions.');
     return;
   }
+  if (requestedSession !== active && voiceListening) void stopVoiceInput();
+  if (requestedSession !== active && voiceMode) stopVoiceMode();
+  if (requestedSession !== active && Capacitor.isNativePlatform()) void voiceConversation.stopSpeaking().catch(() => undefined);
   active = requestedSession;
   render();
 };
@@ -2324,6 +2951,7 @@ if (startupSession) {
   void connect(startupSession).catch(error => console.error('Unable to reconnect to the saved desktop on startup', error));
 }
 document.addEventListener('visibilitychange', () => {
+  if (document.hidden && screenControl.isActive()) void screenControl.stop();
   const session = current();
   if (document.visibilityState === 'visible' && session && session.status !== 'connecting' &&
       terminalHub?.state !== HubConnectionState.Connected) {

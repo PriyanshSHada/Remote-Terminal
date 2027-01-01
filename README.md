@@ -21,7 +21,8 @@ A Northflank-ready self-hosted relay server compatible with the current **Remote
 ## Installation
 
 ```bash
-cd render-backend
+git clone git@github.com:PriyanshSHada/Remote-Terminal.git
+cd Remote-Terminal
 npm ci
 ```
 
@@ -77,6 +78,12 @@ Run `npm test` from the source checkout. The suite starts a temporary relay
 on localhost and connects SignalR clients using the Android and desktop
 protocols. The offline desktop test waits 15 seconds for the activation
 timeout. No phone or desktop agent is required.
+
+Android file uploads require the updated relay, including `upload-relay.js`.
+Deploy the current server alongside the Android app update; the Dockerfile
+includes both files. Uploads and downloads in the Android app are limited to
+20 MiB per file. Enable remote file access in the desktop app and open a
+destination folder before uploading.
 
 ## Connection troubleshooting
 
@@ -159,6 +166,33 @@ AI Agent:
 These controls use the existing desktop relay channels. Their availability
 depends on the paired desktop agent supporting the corresponding operation.
 
+### Live screen and remote input
+
+The session's **Screen** tab requests a live desktop preview and lets you tap,
+drag, scroll, send text, and use common keyboard shortcuts. The person at the
+desktop selects a display and accepts the request; the always-visible sharing
+window can be closed to stop access. Leaving the Screen tab or disconnecting
+also stops sharing. Frames are sent as low-rate JPEG previews, so this is not
+yet a full-speed video stream.
+
+The desktop agent, Android app, and relay all need the screen-control update.
+Desktop input supports Windows and Linux X11. On Linux Wayland, screen sharing
+and input use the desktop portal and PipeWire and depend on portal support and
+user consent. Linux X11 text input currently accepts English keyboard
+characters. Windows protected or secure desktop screens may not be available.
+The maintained desktop sources can be copied into an extracted agent with
+`node screen-control-work/desktop/install-screen-control.js` before packaging.
+The relay change must be deployed before connecting the Screen tab.
+
+## Development and tests
+
+Run the relay tests with `npm test` in the repository root. For the Android
+client, run `npm ci` and `npm run build` in
+`screen-control-work/android-client`; its JavaScript tests can be run with
+`node --test tests/*.test.mjs` from the same directory. Building an Android
+APK also requires a configured Android SDK and Java environment; use
+`npm run android:apk` in that directory.
+
 ## Android AI coding agent
 
 The Android app's **AI Agent** tab supports both OpenAI-compatible Chat
@@ -177,19 +211,32 @@ Enter the exact model ID supported by the selected provider. The app adds the
 appropriate `/chat/completions` or `/v1/messages` endpoint automatically.
 Provider API access or usage may be billed separately.
 
-Select a project folder in **AI Agent**, describe the task, and confirm the
-data-sharing notice. Review each proposed file diff before applying it. Approve
-each shell command individually, then return its output to the agent when it
-finishes. The agent can search filenames or source text, read large files in
-line ranges, make multi-file changes through separate approvals, and run
-relevant validation commands after edits. Recent user/agent chat context is
+Select a project folder in **AI Agent** and describe the task. The data-sharing
+choice is remembered on the device. With **Automatic desktop actions on**, the
+agent runs requested commands and applies workspace edits without separate
+approval. Turn it off to review each action. Commands must return to the shell;
+interactive or long-running commands may time out and require attention in the
+Terminal tab. The agent can search project files and run validation. Recent user/agent chat context is
 kept in memory per desktop while the app is open; use **Clear** in the activity
 panel to remove it. This context is not saved across app restarts.
+
+In **AI Agent**, allow sharing with your provider and tap **Start voice
+conversation** to speak hands-free. Recognized speech is sent automatically;
+the agent speaks its reply and then listens again, including after pauses. With
+wired headphones connected, speak while it is replying to interrupt. Without
+headphones, use **Interrupt and speak**. Stop the conversation at any time.
+Choose Hindi, English (India), or the device language for speech recognition.
+Desktop actions follow the automatic-actions setting. Alternatively, use
+**Dictate** to review a transcription before sending, turn **Replies on** to
+hear replies, or tap **Listen** on an individual reply.
+Speech recognition uses the Android device's configured speech service, which
+may send audio over the internet. Spoken replies use its text-to-speech engine.
 
 The API key is encrypted with Android Keystore. Model requests go directly
 from Android to the configured HTTPS endpoint; the relay does not receive the
 key. Tasks, selected source files, and terminal output are sent to the chosen
-provider. The desktop must be online. Select a project folder and enable
+provider. You can chat while a saved desktop is offline; desktop tools require
+the desktop to be online. Select a project folder and enable
 remote file access for file inspection or edits; desktop-only actions do not
 require a project folder.
 
@@ -207,10 +254,10 @@ may still require you to press Play.
    `https://bedrock-mantle.us-east-1.api.aws/v1` with **OpenAI-compatible**.
 3. Save settings, open the **AI Agent** tab, and tap **Test API connection**.
    API access or usage may be billed separately by your provider.
-4. Choose the project folder on the desktop, describe the task, and confirm
-   the data-sharing notice before starting.
-5. Review and approve each proposed file diff and shell command. After a
-   command finishes in the **Terminal** tab, return its output to the agent.
+4. Choose a project folder if needed, then describe the task. Review the
+   remembered data-sharing and automatic-actions settings.
+5. Use **Stop task** to interrupt. If automatic actions are off, review and
+   approve each proposed file diff and shell command.
 
 The AI Agent tab is available beside **Terminal**. The API key is encrypted
 with Android Keystore and API requests go directly from Android to the

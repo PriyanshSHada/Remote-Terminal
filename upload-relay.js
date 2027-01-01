@@ -73,7 +73,8 @@ function createUploadRelay() {
         if (done) res.set('X-Transfer-Done', '1');
         res.status(204).end();
       }
-      if (done) remove(id);
+      // The desktop may start a second pull while finalizing. Keep the
+      // completion marker briefly so that repeated pulls remain idempotent.
     };
     if (transfer.chunks.length || transfer.done) return deliver();
     transfer.waiter = deliver;

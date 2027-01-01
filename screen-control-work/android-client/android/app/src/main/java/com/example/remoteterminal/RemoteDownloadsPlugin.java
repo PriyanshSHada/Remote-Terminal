@@ -1,6 +1,7 @@
 package com.example.remoteterminal;
 
 import android.content.ContentValues;
+import android.Manifest;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -10,7 +11,10 @@ import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
+import com.getcapacitor.PermissionState;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -19,10 +23,29 @@ import java.io.OutputStream;
 import java.util.Base64;
 
 /** Saves a Base64 file supplied by the web app into Download/RemoteTerminal. */
-@CapacitorPlugin(name = "RemoteDownloads")
+@CapacitorPlugin(name = "RemoteDownloads", permissions = {
+    @Permission(alias = "legacyStorage", strings = { Manifest.permission.WRITE_EXTERNAL_STORAGE })
+})
 public class RemoteDownloadsPlugin extends Plugin {
     @PluginMethod
     public void saveBase64(PluginCall call) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && getPermissionState("legacyStorage") != PermissionState.GRANTED) {
+            requestPermissionForAlias("legacyStorage", call, "storagePermissionResult");
+            return;
+        }
+        save(call);
+    }
+
+    @PermissionCallback
+    private void storagePermissionResult(PluginCall call) {
+        if (getPermissionState("legacyStorage") != PermissionState.GRANTED) {
+            call.reject("Storage permission is needed to save to Downloads on this Android version.");
+            return;
+        }
+        save(call);
+    }
+
+    private void save(PluginCall call) {
         String filename = call.getString("filename");
         String data = call.getString("data");
         if (filename == null || filename.trim().isEmpty() || data == null) {
@@ -58,6 +81,9 @@ public class RemoteDownloadsPlugin extends Plugin {
             try (OutputStream stream = getContext().getContentResolver().openOutputStream(uri)) {
                 if (stream == null) throw new IOException("Could not open Downloads item");
                 stream.write(bytes);
+            } catch (IOException | RuntimeException error) {
+                getContext().getContentResolver().delete(uri, null, null);
+                throw error;
             }
             values.clear();
             values.put(MediaStore.Downloads.IS_PENDING, 0);

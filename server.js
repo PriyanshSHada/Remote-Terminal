@@ -33,7 +33,6 @@ const PORT = parseInt(process.env.PORT || (USE_HTTPS ? "443" : "8080"), 10);
 const HOST = process.env.HOST || "0.0.0.0";
 const PUBLIC_SERVER_URL = normalizeOptionalUrl(process.env.PUBLIC_SERVER_URL || process.env.SERVER_URL || "");
 const AGENT_SECRET = process.env.AGENT_SECRET || null;
-const JOIN_PASSWORD = process.env.JOIN_PASSWORD || null;
 const TRUST_PROXY = process.env.TRUST_PROXY !== "false";
 const SESSION_TOKEN_LIFETIME_MINUTES = parseInt(process.env.SESSION_TOKEN_LIFETIME_MINUTES || "1440", 10);
 const AGENT_TOKEN_LIFETIME_MINUTES = parseInt(process.env.AGENT_TOKEN_LIFETIME_MINUTES || "1440", 10);
@@ -61,13 +60,14 @@ class Session {
     const token = generateToken();
     this.pairingToken = token;
     this.qrPairingToken = token;
-    this.joinPasswordHash = JOIN_PASSWORD ? hashText(JOIN_PASSWORD) : null;
     this.status = "pending";
     this.hostname = null;
     this.os = null;
     this.mobileDeviceName = null;
     this.mobilePlatform = null;
     this.mobileClientIp = null;
+    this.screenPending = false;
+    this.screenActive = false;
     this.agentId = null;
     this.createdAt = now;
     this.lastActiveAt = now;
@@ -77,7 +77,8 @@ class Session {
       agentHub: { agent: null },
       terminalHub: { agent: null, mobile: null },
       clipboardHub: { agent: null, mobile: null },
-      filesHub: { agent: null, mobile: null }
+      filesHub: { agent: null, mobile: null },
+      screenHub: { agent: null, mobile: null }
     };
   }
 }
@@ -110,10 +111,6 @@ function generateSessionId() {
 
 function generateToken() {
   return crypto.randomBytes(32).toString("hex");
-}
-
-function hashText(value) {
-  return crypto.createHash("sha256").update(String(value), "utf8").digest("hex");
 }
 
 function normalizeOptionalUrl(value) {
@@ -197,14 +194,6 @@ function createMobileToken(sessionId) {
   return { token, expiresAt: new Date(expiresAt).toISOString() };
 }
 
-function verifyPassword(session, password) {
-  if (!session.joinPasswordHash && !JOIN_PASSWORD) return true;
-  const required = session.joinPasswordHash || (JOIN_PASSWORD ? hashText(JOIN_PASSWORD) : null);
-  if (!required) return true;
-  if (!password) return false;
-  return hashText(password) === required;
-}
-
 function findSession(idOrCode) {
   if (!idOrCode) return null;
   const raw = String(idOrCode).trim();
@@ -252,6 +241,12 @@ function setHubConnection(session, conn) {
   if (conn.boundHubPath) detachChannel(conn);
   const previous = hub[conn.role];
   if (previous) {
+    if (conn.hubPath === '/screenHub') {
+      session.screenPending = false;
+      session.screenActive = false;
+      const peer = hub[conn.role === 'mobile' ? 'agent' : 'mobile'];
+      if (peer?.ws.readyState === 1) sendInvocation(peer.ws, conn.role === 'mobile' ? 'OnStopScreenShare' : 'ScreenShareStopped', conn.role === 'mobile' ? [session.sessionId] : []);
+    }
     previous.boundHubPath = null;
     previous.replaced = true;
     finishActivation(previous, "Connection replaced");
@@ -271,9 +266,17 @@ function detachChannel(conn, keepShellsAlive = false) {
   if (hub[conn.role] !== conn) return;
   hub[conn.role] = null;
   conn.boundHubPath = null;
+  if (conn.hubPath === "/screenHub") {
+    session.screenPending = false;
+    session.screenActive = false;
+    const peer = hub[conn.role === "mobile" ? "agent" : "mobile"];
+    if (peer?.ws.readyState === 1) sendInvocation(peer.ws, conn.role === "mobile" ? "OnStopScreenShare" : "ScreenShareStopped", conn.role === "mobile" ? [session.sessionId] : []);
+  }
   finishActivation(conn, "Connection closed");
   refreshSessionState(session);
   if (conn.hubPath !== "/terminalHub") return;
+  const screenConn = session.hubs.screenHub[conn.role];
+  if (screenConn) detachChannel(screenConn);
   if (conn.role === "mobile") notifyMobilePresence(session, false, keepShellsAlive);
   else notifySessionDisconnected(session);
 }
@@ -392,7 +395,6 @@ function connectionInfoFromToken(req) {
 
 function sessionView(session, baseUrl) {
   const agentServerUrl = baseUrl;
-  const requiresJoinPassword = Boolean(session.joinPasswordHash || JOIN_PASSWORD);
   return {
     sessionId: session.sessionId,
     agentServerUrl,
@@ -400,7 +402,6 @@ function sessionView(session, baseUrl) {
     hostname: session.hostname,
     os: session.os,
     status: session.status,
-    requiresJoinPassword,
     isAgentConnected: Boolean(session.agentConnected),
     isMobileConnected: Boolean(session.mobileConnected),
     isMobileOccupied: Boolean(session.mobileConnected),
@@ -496,11 +497,24 @@ const relayMethods = {
   clipboardHub: {
     mobile: { SendMobileClipboard: "MobileClipboard", RequestDesktopClipboard: "OnRequestDesktopClipboard" },
     agent: { SendDesktopClipboard: "DesktopClipboard" }
+  },
+  screenHub: {
+    mobile: { StartScreenShare: "OnStartScreenShare", StopScreenShare: "OnStopScreenShare", SendScreenInput: "OnScreenInput" },
+    agent: { ScreenShareStarted: "ScreenShareStarted", ScreenFrame: "ReceiveScreenFrame", ScreenShareStopped: "ScreenShareStopped", ScreenShareError: "ScreenShareError" }
   }
 };
 
 const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
 const DOWNLOAD_CHUNK_BYTES = 512 * 1024;
+
+function validScreenInput(event) {
+  if (!event || typeof event !== 'object') return false;
+  if (['move', 'down', 'up'].includes(event.type)) return Number.isFinite(event.x) && Number.isFinite(event.y) && event.x >= 0 && event.x <= 1 && event.y >= 0 && event.y <= 1 && (event.type === 'move' || [1, 2, 3].includes(event.button));
+  if (event.type === 'scroll') return Number.isInteger(event.delta) && event.delta !== 0 && Math.abs(event.delta) <= 5;
+  if (event.type === 'key') return ['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Delete', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key);
+  if (event.type === 'hotkey') return ['A', 'C', 'V', 'X', 'Z'].includes(event.key);
+  return event.type === 'text' && typeof event.text === 'string' && event.text.length > 0 && event.text.length <= 256 && !/[\x00-\x1f\x7f]/.test(event.text);
+}
 
 function relayInvocation(conn, message, session, hubPath) {
   const key = hubPath.slice(1);
@@ -513,6 +527,20 @@ function relayInvocation(conn, message, session, hubPath) {
   if (peer?.ws.readyState !== 1) {
     return sendCompletion(conn.ws, invocationId, undefined, "Peer is not connected");
   }
+  if (key === 'screenHub') {
+    if (method === 'StartScreenShare') { session.screenPending = true; session.screenActive = false; }
+    else if (method === 'StopScreenShare' || method === 'ScreenShareStopped' || method === 'ScreenShareError') { session.screenPending = false; session.screenActive = false; }
+    else if (method === 'ScreenShareStarted') {
+      if (!session.screenPending) return sendCompletion(conn.ws, invocationId, undefined, 'Screen sharing was not requested');
+      session.screenPending = false; session.screenActive = true;
+    } else if ((method === 'ScreenFrame' || method === 'SendScreenInput') && !session.screenActive) return sendCompletion(conn.ws, invocationId, undefined, 'Screen sharing is not active');
+  }
+  if (key === "screenHub" && method === "ScreenFrame") {
+    const frame = args[1];
+    if (!(frame instanceof Uint8Array) || !frame.byteLength || frame.byteLength > 1024 * 1024) return sendCompletion(conn.ws, invocationId, undefined, "Invalid screen frame");
+    if (peer.ws.bufferedAmount > 2 * 1024 * 1024) return sendCompletion(conn.ws, invocationId, null);
+  }
+  if (key === 'screenHub' && method === 'SendScreenInput' && !validScreenInput(args[1])) return sendCompletion(conn.ws, invocationId, undefined, 'Invalid screen input');
 
   if (key === "filesHub" && conn.role === "mobile") {
     try {
@@ -555,10 +583,7 @@ function handleAgentHubInvocation(conn, message) {
 
   switch (method) {
     case "RegisterAgent": {
-      const [, hostname, platform, joinPassword] = message.arguments || [];
-      const password = typeof joinPassword === "string" ? joinPassword.trim() : "";
-      if (password) session.joinPasswordHash = hashText(password);
-      else if (joinPassword === "") session.joinPasswordHash = JOIN_PASSWORD ? hashText(JOIN_PASSWORD) : null;
+      const [, hostname, platform] = message.arguments || [];
       session.hostname = hostname || session.hostname;
       session.os = platform || session.os;
       setHubConnection(session, conn);
@@ -675,7 +700,7 @@ function handleRelayHubInvocation(conn, message, hubPath) {
     case "DisconnectSession":
     case "LeaveSession":
       if (terminal && conn.role === "mobile") {
-        for (const channel of [session.hubs.clipboardHub, session.hubs.filesHub]) {
+        for (const channel of [session.hubs.clipboardHub, session.hubs.filesHub, session.hubs.screenHub]) {
           if (channel.mobile) detachChannel(channel.mobile);
         }
       }
@@ -891,13 +916,11 @@ app.post("/api/session/:sessionId/refresh-token", (req, res) => {
 });
 
 function handleMobileScan(req, res, session) {
-  const { deviceName, platform, joinPassword, qrPairingToken } = req.body || {};
+  const { deviceName, platform, qrPairingToken } = req.body || {};
   if (!isSessionOpen(session)) {
     return res.status(403).json({ error: "Session is closed" });
   }
   
-  // QR pairing with valid qrPairingToken bypasses password check.
-  // Desktop puts pairingToken into the QR code; mobile sends it as qrPairingToken.
   const hasValidQrToken = Boolean(
     qrPairingToken && (
       (session.qrPairingToken && qrPairingToken === session.qrPairingToken) ||
@@ -907,13 +930,6 @@ function handleMobileScan(req, res, session) {
 
   if (qrPairingToken && !hasValidQrToken) {
     return res.status(400).json({ error: "Invalid pairing token" });
-  }
-
-  if (!hasValidQrToken) {
-    const passwordRequired = Boolean(session.joinPasswordHash || JOIN_PASSWORD);
-    if (!passwordRequired || !verifyPassword(session, joinPassword)) {
-      return res.status(403).json({ error: "Invalid join password" });
-    }
   }
 
   const token = createMobileToken(session.sessionId);
@@ -971,7 +987,7 @@ app.get("/api/mobile/session/:sessionId", (req, res) => {
   });
 });
 
-const hubPaths = new Set(["/agentHub", "/terminalHub", "/clipboardHub", "/filesHub"]);
+const hubPaths = new Set(["/agentHub", "/terminalHub", "/clipboardHub", "/filesHub", "/screenHub"]);
 
 function authorizedHubClient(req, hubPath) {
   const auth = connectionInfoFromToken(req);
@@ -1126,7 +1142,6 @@ function startServer() {
     console.log(`Hub endpoints: ${base}/agentHub, /terminalHub, /clipboardHub, /filesHub`);
     if (PUBLIC_SERVER_URL) console.log(`Public server URL: ${PUBLIC_SERVER_URL}`);
     if (AGENT_SECRET) console.log("Agent secret: enabled");
-    if (JOIN_PASSWORD) console.log("Join password: enabled");
   });
 
   return server;

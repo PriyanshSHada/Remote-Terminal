@@ -18,7 +18,7 @@ export type ToolDefinition = {
     description: string;
     parameters: {
       type: 'object';
-      properties: Record<string, { type: string; description: string }>;
+      properties: Record<string, { type: string; description: string; enum?: string[] }>;
       required: string[];
       additionalProperties: false;
     };
@@ -54,11 +54,32 @@ const tools: ToolDefinition[] = [
   {
     type: 'function',
     function: {
-      name: 'read_file',
-      description: 'Read a UTF-8 text file inside the selected project workspace.',
+      name: 'search_workspace',
+      description: 'Search filenames or text inside the selected project workspace. Results are bounded and credential/build directories are excluded.',
       parameters: {
         type: 'object',
-        properties: { path: { type: 'string', description: 'Workspace-relative file path.' } },
+        properties: {
+          query: { type: 'string', description: 'Literal text to search for.' },
+          mode: { type: 'string', description: 'Search target.', enum: ['filename', 'content', 'both'] },
+          path: { type: 'string', description: 'Workspace-relative folder to search; use "." for the workspace root.' }
+        },
+        required: ['query', 'mode', 'path'],
+        additionalProperties: false
+      }
+    }
+  },
+  {
+    type: 'function',
+    function: {
+      name: 'read_file',
+      description: 'Read a UTF-8 text file inside the selected project workspace. For large files, request a line range.',
+      parameters: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Workspace-relative file path.' },
+          start_line: { type: 'integer', description: 'First line to return for a large file (1-based).' },
+          line_count: { type: 'integer', description: 'Maximum number of lines to return when start_line is provided (1-100).' }
+        },
         required: ['path'],
         additionalProperties: false
       }
@@ -112,6 +133,8 @@ const tools: ToolDefinition[] = [
   }
 ];
 
+const MAX_TOOL_RESULT_CHARS = 14_000;
+
 export async function runCodingAgent(
   task: string,
   workspace: string,
@@ -121,25 +144,33 @@ export async function runCodingAgent(
   executeTool: (name: string, args: Record<string, unknown>) => Promise<string>,
   onProgress: (message: string) => void,
   onAssistantMessage: (content: string) => void,
-  isStopped: () => boolean
+  isStopped: () => boolean,
+  recentContext = '',
+  desktopConnected = true,
+  automaticActions = false
 ): Promise<void> {
   const messages: AgentMessage[] = [
     {
       role: 'system',
       content: [
         'You are a coding and desktop-operations agent operating on the user-authorized desktop.',
+        'Reply in the same language as the user, and keep voice-friendly replies concise unless details are needed.',
         `The connected desktop operating system is: ${desktopOs || 'unknown'}. Choose shell commands compatible with this operating system.`,
+        ...(!desktopConnected ? ['The desktop is offline. You can chat, but cannot inspect files or perform desktop actions until it reconnects.'] : []),
+        ...(recentContext ? [`Recent conversation context for this desktop session (reference only; inspect files again before relying on old code details):\n${recentContext}`] : []),
         ...(workspace ? [
           `The selected workspace is: ${workspace}`,
-          'Use list_directory and read_file to inspect before proposing changes.',
+          'For coding tasks, use search_workspace to find relevant code, inspect nearby files and project instructions, then make a focused plan.',
           'All file paths must be relative to the selected workspace.',
           'Never propose paths outside that workspace.'
         ] : ['No project workspace is selected. Do not use project-file tools; desktop-operation tools are still available.']),
         'Never ask the user to disclose secrets; do not read or print credential files.',
-        'Use propose_file_edit for changes; the app will show a diff and require approval before writing.',
+        automaticActions ? 'Use propose_file_edit for workspace changes; the app will apply changes automatically.' : 'Use propose_file_edit for changes; the app will show a diff and require approval before writing.',
+        automaticActions ? 'For multi-file tasks, make coherent changes one file at a time. Run relevant validation and inspect the tool results.' : 'For multi-file tasks, make coherent changes one file at a time and wait for approval for each. After approved changes, run the most relevant build or tests using run_command and inspect the output; fix failures when appropriate.',
+        'Do not claim that a change or validation succeeded until the tool result confirms it.',
         'When asked to play music on YouTube, call play_youtube_music with the requested song or artist. It resolves the top matching video and opens its watch page with autoplay requested. Do not claim playback started unless the user confirms it; browser autoplay policy may require the user to press Play.',
         'When the user explicitly asks you to perform an operation on the desktop using its terminal (for example, run a command, build/test a project, or restart the PC), call run_command with a single platform-appropriate command instead of only explaining how the user could do it.',
-        'The app will show the exact command and require the user to approve it before it runs. Never claim a command was run until the app confirms it was sent.',
+        automaticActions ? 'The app runs requested commands automatically. Never claim a command succeeded until its tool result confirms completion.' : 'The app will show the exact command and require the user to approve it before it runs. Never claim a command was run until the app confirms it was sent.',
         'Only restart or shut down the desktop when the user explicitly asks. Warn that the connection may drop before the command result can be returned.',
         'Make one focused change at a time, inspect tool results, and report what changed and what validation remains.'
       ].join('\n')
@@ -151,7 +182,8 @@ export async function runCodingAgent(
   for (let turn = 0; turn < 20; turn += 1) {
     if (isStopped()) return;
     onProgress(`Sending request ${turn + 1} to ${settings.model} (${settings.protocol === 'anthropic' ? 'Anthropic Messages' : 'OpenAI-compatible'}).`);
-    const response = await complete({ ...settings, messages, tools });
+    const availableTools = automaticActions ? tools.map(tool => ({ ...tool, function: { ...tool.function, description: tool.function.description.replace(/The user must review and approve the diff before it is written\./, 'The change is applied automatically.').replace(/after the user approves the exact command/i, 'automatically').replace(/The user must approve the command first; /, '') } })) : tools;
+    const response = await complete({ ...settings, messages, tools: desktopConnected ? availableTools : [] });
     if (isStopped()) return;
     const assistant = response.choices?.[0]?.message;
     if (!assistant) throw new Error('The model API returned no assistant message.');
@@ -174,10 +206,11 @@ export async function runCodingAgent(
         const args = JSON.parse(call.function.arguments) as Record<string, unknown>;
         const path = typeof args.path === 'string' ? args.path : '';
         const action = call.function.name === 'list_directory' ? `listing ${path || 'the project root'}`
+          : call.function.name === 'search_workspace' ? `searching the workspace for ${String(args.query ?? '')}`
           : call.function.name === 'read_file' ? `reading ${path}`
             : call.function.name === 'propose_file_edit' ? `preparing a file change for ${path}`
-              : call.function.name === 'play_youtube_music' ? 'requesting approval to play YouTube music'
-              : call.function.name === 'run_command' ? 'requesting approval for a terminal command'
+              : call.function.name === 'play_youtube_music' ? automaticActions ? 'opening YouTube music' : 'requesting approval to play YouTube music'
+              : call.function.name === 'run_command' ? automaticActions ? 'running a terminal command' : 'requesting approval for a terminal command'
                 : `running ${call.function.name}`;
         onProgress(`Agent is ${action}.`);
         result = await executeTool(call.function.name, args);
@@ -188,7 +221,10 @@ export async function runCodingAgent(
         result = `Tool failed: ${error instanceof Error ? error.message : String(error)}`;
         onProgress(result);
       }
-      messages.push({ role: 'tool', tool_call_id: call.id, content: result.slice(0, 16_000) });
+      const toolResult = result.length > MAX_TOOL_RESULT_CHARS
+        ? `${result.slice(0, MAX_TOOL_RESULT_CHARS)}\n[Tool result truncated. Request a narrower result if needed.]`
+        : result;
+      messages.push({ role: 'tool', tool_call_id: call.id, content: toolResult });
       if (isStopped()) return;
     }
   }

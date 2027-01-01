@@ -7,6 +7,7 @@ const hub_payload_1 = require("./hub-payload");
 const hub_paths_1 = require("./hub-paths");
 const node_os_1 = require("node:os");
 const network_speed_1 = require("../network/network-speed");
+const { createScreenShareController } = require("./screen-share");
 const backend_fetch_1 = require("../network/backend-fetch");
 class AgentConnection {
     static DefaultRequestTimeoutMs = 12_000;
@@ -21,6 +22,9 @@ class AgentConnection {
     terminalHub;
     clipboardHub;
     filesHub;
+    screenHub;
+    screenShare;
+    screenHubStarting = false;
     agentAccessToken = "";
     agentTokenExpiresAt = 0;
     heartbeatTimer = null;
@@ -323,6 +327,7 @@ class AgentConnection {
                 this.clipboardHub.invoke("BindAgentChannel", sessionId),
                 this.filesHub.invoke("BindAgentChannel", sessionId)
             ]);
+            void this.startScreenHub(sessionId);
             this.startAgentHeartbeat(sessionId);
             await Promise.resolve(this.options.onHubReconnected?.());
         }
@@ -337,6 +342,7 @@ class AgentConnection {
         await Promise.all(this.allHubs().map((hub) => this.startHubIfNeeded(hub)));
     }
     async stopAllHubs() {
+        await this.stopScreenHub();
         await Promise.all(this.allHubs().map((hub) => hub.stop().catch(() => undefined)));
     }
     async startHubIfNeeded(hub) {
@@ -427,6 +433,7 @@ class AgentConnection {
             await this.connect({ requireAllHubs: true });
             await this.bindSessionHubs(sessionId);
             this.sessionHubsActive = true;
+            void this.startScreenHub(sessionId);
             this.startAgentHeartbeat(sessionId);
         });
         this.sessionHubLifecycle = activation.catch(() => undefined);
@@ -436,6 +443,7 @@ class AgentConnection {
     async deactivateSessionHubs() {
         const deactivation = this.sessionHubLifecycle.then(async () => {
             this.sessionHubsActive = false;
+            await this.stopScreenHub();
             await Promise.all([
                 this.terminalHub.stop().catch(() => undefined),
                 this.clipboardHub.stop().catch(() => undefined),
@@ -451,6 +459,39 @@ class AgentConnection {
             this.clipboardHub.invoke("BindAgentChannel", sessionId),
             this.filesHub.invoke("BindAgentChannel", sessionId)
         ]);
+    }
+    async startScreenHub(sessionId) {
+        if (this.screenHubStarting || !this.sessionHubsActive || this.screenHub?.state === signalr_1.HubConnectionState.Connected) return;
+        this.screenHubStarting = true;
+        try {
+            await this.stopScreenHub();
+            if (!this.sessionHubsActive) return;
+            const hub = this.createHub('/screenHub');
+            const controller = createScreenShareController(hub);
+            this.screenHub = hub;
+            this.screenShare = controller;
+            hub.onreconnecting(() => { void controller.stop(false); });
+            hub.onclose(() => { void controller.stop(false); });
+            hub.onreconnected(() => { void hub.invoke('BindAgentChannel', sessionId).catch(console.error); });
+            try {
+                await hub.start();
+                if (this.screenHub !== hub || !this.sessionHubsActive) { await hub.stop(); return; }
+                await hub.invoke('BindAgentChannel', sessionId);
+            } catch (error) {
+                console.error('Screen channel unavailable', error);
+                if (this.screenHub === hub) await this.stopScreenHub();
+            }
+        } finally {
+            this.screenHubStarting = false;
+        }
+    }
+    async stopScreenHub() {
+        const hub = this.screenHub;
+        const controller = this.screenShare;
+        this.screenHub = undefined;
+        this.screenShare = undefined;
+        await controller?.stop(false);
+        await hub?.stop().catch(() => undefined);
     }
     async waitUntilAllHubsConnected(timeoutMs = 30_000) {
         const deadline = Date.now() + timeoutMs;
@@ -484,6 +525,7 @@ class AgentConnection {
         if (needAllHubs && sessionId) {
             await this.connect({ requireAllHubs: true });
             await this.bindSessionHubs(sessionId);
+            void this.startScreenHub(sessionId);
             this.startAgentHeartbeat(sessionId);
         }
         else {
@@ -507,13 +549,13 @@ class AgentConnection {
         await this.connect({ requireAllHubs: true });
         await this.clipboardHub.invoke("SendDesktopClipboard", sessionId, text);
     }
-    async registerAgent(sessionId, joinPassword) {
+    async registerAgent(sessionId) {
         await this.connect({ requireAllHubs: false });
         const maxAttempts = 3;
         let lastError;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             try {
-                const raw = await this.agentHub.invoke("RegisterAgent", sessionId, (0, node_os_1.hostname)(), (0, node_os_1.platform)(), joinPassword);
+                const raw = await this.agentHub.invoke("RegisterAgent", sessionId, (0, node_os_1.hostname)(), (0, node_os_1.platform)());
                 const response = (0, hub_payload_1.normalizeRegisterAgentResponse)(raw);
                 if (!response.pairingCode) {
                     throw new Error("RegisterAgent returned an empty pairing code.");

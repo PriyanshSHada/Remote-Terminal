@@ -5,6 +5,7 @@ import faviconUrl from './assets/favicon.ico';
 import { Capacitor, registerPlugin } from '@capacitor/core';
 import { CapacitorBarcodeScanner, CapacitorBarcodeScannerTypeHint } from '@capacitor/barcode-scanner';
 import { Clipboard } from '@capacitor/clipboard';
+import { Keyboard } from '@capacitor/keyboard';
 import { HubConnection, HubConnectionBuilder, HubConnectionState, HttpTransportType, LogLevel } from '@microsoft/signalr';
 import { MessagePackHubProtocol } from '@microsoft/signalr-protocol-msgpack';
 import { runCodingAgent, type AgentMessage, type ApiProtocol, type CompleteChat, type ToolDefinition } from './ai-agent';
@@ -89,6 +90,12 @@ const MAX_COMMAND_CHARS = 2000;
 const MAX_REMOTE_TRANSFER_BYTES = 20 * 1024 * 1024;
 const aiProvider = registerPlugin<AiProviderPlugin>('AiProvider');
 const remoteDownloads = registerPlugin<RemoteDownloadsPlugin>('RemoteDownloads');
+
+// Keep the navigation from covering the editor when Android opens its keyboard.
+if (Capacitor.isNativePlatform()) {
+  void Keyboard.addListener('keyboardWillShow', () => document.body.classList.add('keyboard-open'));
+  void Keyboard.addListener('keyboardWillHide', () => document.body.classList.remove('keyboard-open'));
+}
 
 function loadStore(): Store {
   const fallback: Store = {
@@ -210,15 +217,25 @@ const escapeHtml = (value: string) => value.replace(/[&<>"']/g, char => ({
 }[char]!));
 const current = () => store.sessions.find(session => session.id === active);
 const pill = (status: Status) => `<span class="status ${status}"><i></i>${status}</span>`;
-const head = (body: string) => `<main class="app-shell"><header class="topbar"><button class="brand" data-a="home"><img src="${logoUrl}" alt=""><span>Remote Terminal</span></button><button class="avatar" data-a="settings" aria-label="Settings">⚙</button></header>${body}<dialog id="dialog"></dialog></main>`;
+const head = (body: string, variant: 'home-shell' | 'session-shell') => `<main class="app-shell ${variant}"><header class="topbar"><button class="brand" data-a="home"><img src="${logoUrl}" alt=""><span>Remote Terminal</span></button><button class="avatar" data-a="settings" aria-label="Settings">⚙</button></header>${body}<dialog id="dialog"></dialog></main>`;
+const tabIcon = (name: Tab) => {
+  const paths: Record<Tab, string> = {
+    terminal: '<rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="m7.5 9 3 3-3 3m6 1h3.5"/>',
+    agent: '<path d="m12 3 1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3Z"/><path d="m19 14 1 2.5 2.5 1-2.5 1L19 21l-1-2.5-2.5-1 2.5-1L19 14Z"/>',
+    files: '<path d="M3.5 7.5h6l2 2h9v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2v-10Z"/><path d="M3.5 7.5v-1a2 2 0 0 1 2-2h4l2 2h5"/>',
+    tools: '<path d="M14.5 6.5a4.5 4.5 0 0 0-5.8 5.8l-5.1 5.1a2.1 2.1 0 0 0 3 3l5.1-5.1a4.5 4.5 0 0 0 5.8-5.8l-2.7 2.7-3-3 2.7-2.7Z"/>',
+    session: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-8h.01"/>'
+  };
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name]}</svg>`;
+};
 const nextRequestId = () => `ai-${Date.now()}-${++requestSequence}`;
 
 function homePage(): string {
-  return head(`<section class="hero"><p class="eyebrow">REMOTE ACCESS</p><h1>Your desktops</h1><p>Securely connect to a Remote Terminal desktop.</p></section>
-    <section class="panel pair-panel"><div><h2>Pair a desktop</h2><p>Scan its QR code, paste a pairing code, or enter a session ID.</p></div><div class="button-row"><button class="primary" data-a="scan-qr">Scan QR</button><button class="secondary" data-a="pair" data-mode="code">Paste code</button><button class="secondary" data-a="pair" data-mode="session">Enter ID</button></div></section>
-    ${pairingStatus ? `<p class="${pairingStatus.startsWith('Pairing failed:') || pairingStatus.startsWith('QR scan failed:') ? 'error' : 'hint'}">${escapeHtml(pairingStatus)}</p>` : ''}
-    <section class="list-head"><h2>Saved sessions</h2></section>
-    <section class="session-list">${store.sessions.map(session => `<article class="session-card"><div class="session-main"><div class="desktop-icon">▣</div><div><h3>${escapeHtml(session.name)}</h3><p>${escapeHtml(session.host)} · ${escapeHtml(session.os)}</p>${pill(session.status)}</div></div><div class="session-actions"><button class="secondary" data-a="remove" data-id="${escapeHtml(session.id)}">Remove</button><button class="primary" data-a="open" data-id="${escapeHtml(session.id)}">Connect</button></div></article>`).join('') || '<p class="empty">No saved desktops. Pair one above.</p>'}</section>`);
+  return head(`<section class="hero"><p class="eyebrow">REMOTE ACCESS</p><h1>Your desktops</h1><p>Pick up where you left off. Connect to a desktop or pair a new one in seconds.</p></section>
+    <section class="panel pair-panel" aria-labelledby="pair-heading"><div class="pair-copy"><p class="eyebrow">NEW CONNECTION</p><h2 id="pair-heading">Pair a desktop</h2><p>Scan its QR code, paste a pairing code, or enter a session ID.</p></div><div class="button-row" aria-label="Pairing options"><button class="primary" data-a="scan-qr">Scan QR</button><button class="secondary" data-a="pair" data-mode="code">Paste code</button><button class="secondary" data-a="pair" data-mode="session">Enter ID</button></div></section>
+    <div role="status" aria-live="polite">${pairingStatus ? `<p class="${pairingStatus.startsWith('Pairing failed:') || pairingStatus.startsWith('QR scan failed:') ? 'error' : 'hint'} pairing-status">${escapeHtml(pairingStatus)}</p>` : ''}</div>
+    <section class="list-head"><div><p class="eyebrow">YOUR DEVICES</p><h2>Saved sessions</h2></div><span class="session-count">${store.sessions.length} ${store.sessions.length === 1 ? 'desktop' : 'desktops'}</span></section>
+    <section class="session-list">${store.sessions.map(session => `<article class="session-card"><div class="session-main"><div class="desktop-icon" aria-hidden="true">▣</div><div><h3>${escapeHtml(session.name)}</h3><p>${escapeHtml(session.host)} · ${escapeHtml(session.os)}</p>${pill(session.status)}</div></div><div class="session-actions"><button class="secondary" data-a="remove" data-id="${escapeHtml(session.id)}">Remove</button><button class="primary" data-a="open" data-id="${escapeHtml(session.id)}">Connect</button></div></article>`).join('') || '<div class="empty-state"><span aria-hidden="true">▣</span><strong>No desktops paired yet</strong><p>Pair a desktop above and it will be ready here next time.</p></div>'}</section>`, 'home-shell');
 }
 
 function terminalPage(session: Session): string {
@@ -231,7 +248,7 @@ function terminalPage(session: Session): string {
     <section class="terminal-shortcuts"><div class="terminal-shortcuts-heading"><strong>Keyboard shortcuts</strong><span>Send keys to the remote shell</span></div>
       <div class="quick-keys" role="group" aria-label="Terminal keyboard shortcuts">${['Ctrl+C', 'Ctrl+Z', 'Tab', '↑', '↓', 'Esc'].map(key => `<button type="button" data-a="key" data-key="${key}" aria-label="${key === '↑' ? 'Arrow up' : key === '↓' ? 'Arrow down' : key}" ${session.status !== 'online' ? 'disabled' : ''}>${key}</button>`).join('')}</div>
     </section>
-    <form id="command-form" class="command-form"><span class="prompt" aria-hidden="true">$</span><input id="command" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" ${session.status !== 'online' ? 'disabled' : ''} placeholder="${session.status === 'online' ? 'Type a command…' : 'Desktop is offline'}" aria-label="Command to run on desktop"><button class="primary" aria-label="Send command" ${session.status !== 'online' ? 'disabled' : ''}>Send</button></form>
+    <form id="command-form" class="command-form"><span class="prompt" aria-hidden="true">$</span><input id="command" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="send" ${session.status !== 'online' ? 'disabled' : ''} placeholder="${session.status === 'online' ? 'Type a command…' : 'Desktop is offline'}" aria-label="Command to run on desktop"><button class="primary" aria-label="Send command" ${session.status !== 'online' ? 'disabled' : ''}>Send</button></form>
   </section>`;
 }
 
@@ -582,9 +599,9 @@ function sessionPageFor(session: Session): string {
       : tab === 'tools' ? toolsPage(session)
         : tab === 'agent' ? agentPage(session)
           : sessionPage(session);
-  return head(`<section class="session-header"><button class="back" data-a="home">‹</button><div><p class="eyebrow">${escapeHtml(session.os)} DESKTOP</p><h1>${escapeHtml(session.name)}</h1><p>${escapeHtml(session.host)} · ${pill(session.status)}</p></div><button class="danger" data-a="leave">Disconnect</button></section>
+  return head(`<section class="session-header"><button class="back" data-a="home" aria-label="Back to saved desktops">‹</button><div><p class="eyebrow">${escapeHtml(session.os)} DESKTOP</p><h1>${escapeHtml(session.name)}</h1><p class="session-meta">${escapeHtml(session.host)} · ${pill(session.status)}</p></div><button class="danger" data-a="leave">Disconnect</button></section>
     ${session.connectionError ? `<p class="error connection-error">${escapeHtml(session.connectionError)}</p>` : ''}
-    <nav class="tabs" aria-label="Session navigation">${(['terminal', 'agent', 'files', 'tools', 'session'] as Tab[]).map(name => `<button data-a="tab" data-tab="${name}" aria-current="${tab === name ? 'page' : 'false'}" class="${tab === name ? 'selected' : ''}">${name === 'agent' ? 'AI Agent' : name[0].toUpperCase() + name.slice(1)}</button>`).join('')}</nav>${content}`);
+    <nav class="tabs" aria-label="Session navigation">${(['terminal', 'agent', 'files', 'tools', 'session'] as Tab[]).map(name => `<button type="button" data-a="tab" data-tab="${name}" aria-current="${tab === name ? 'page' : 'false'}" class="${tab === name ? 'selected' : ''}"><span class="tab-icon">${tabIcon(name)}</span><span class="tab-label">${name === 'agent' ? 'AI Agent' : name[0].toUpperCase() + name.slice(1)}</span></button>`).join('')}</nav>${content}`, 'session-shell');
 }
 
 function render(): void {

@@ -180,7 +180,11 @@ Provider API access or usage may be billed separately.
 Select a project folder in **AI Agent**, describe the task, and confirm the
 data-sharing notice. Review each proposed file diff before applying it. Approve
 each shell command individually, then return its output to the agent when it
-finishes.
+finishes. The agent can search filenames or source text, read large files in
+line ranges, make multi-file changes through separate approvals, and run
+relevant validation commands after edits. Recent user/agent chat context is
+kept in memory per desktop while the app is open; use **Clear** in the activity
+panel to remove it. This context is not saved across app restarts.
 
 The API key is encrypted with Android Keystore. Model requests go directly
 from Android to the configured HTTPS endpoint; the relay does not receive the
@@ -213,8 +217,10 @@ with Android Keystore and API requests go directly from Android to the
 provider; the relay does not receive the key. Source files and terminal output
 are sent to the selected API only while running an agent task.
 Agent file reads and writes are limited to 1 MiB per file; source-file contents
-larger than 40 KiB are not sent as model context. Common credential, private-key,
-and Git metadata paths are blocked from the file tools.
+are returned in bounded excerpts, and large files can be read by line range.
+Workspace search is bounded and skips common generated and credential
+directories. Common credential, private-key, and Git metadata paths are blocked
+from the file tools.
 
 ## Security notes
 

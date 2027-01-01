@@ -94,13 +94,39 @@ Requests without an Origin header still require the usual authentication.
 ## Desktop/Linux agent setup
 
 1. Open Remote Terminal desktop app on Windows, macOS, or Linux.
-2. Go to Settings → Switch connection mode → **Cloud**
+2. Select **Cloud** in Settings. The cloud-only installer already uses this mode.
 3. Set backend URL to your server: `https://your-service.northflank.app`
 4. If you set `AGENT_SECRET`, configure it in the agent environment:
    ```bash
    REMOTE_TERMINAL_AGENT_SECRET=your-strong-secret remote-terminal
    ```
 5. Restart the agent. It will bootstrap and show a QR code.
+
+## Install the desktop agent from a terminal
+
+Place the matching installer and install script in the same folder. The script asks for one-time confirmation, installs the app, and starts it minimized when a desktop session is available. The app keeps pairing and activity history in the user profile; terminal transcripts are not saved. Login startup follows the saved setting and can be changed in Settings.
+
+### Linux x64
+
+```bash
+chmod +x install-linux.sh
+./install-linux.sh
+```
+
+The script uses `sudo` for the `.deb` install. If there is no active graphical session, start the agent after logging in with:
+
+```bash
+"/opt/Remote Terminal/run-linux.sh" --start-minimized
+```
+
+### Windows x64 (PowerShell)
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+.\install-windows.ps1
+```
+
+The installer requests administrator approval once. To uninstall, use the normal package manager on Linux or Windows **Installed apps**; user-profile pairing and activity data are kept.
 
 ## Mobile app setup
 

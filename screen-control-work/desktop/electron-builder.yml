@@ -1,0 +1,58 @@
+appId: com.remoteterminal.agent
+productName: Remote Terminal
+artifactName: "RemoteTerminal-${version}-${os}-${arch}.${ext}"
+asar: true
+asarUnpack:
+  - "node_modules/**/*.node"
+  - "node_modules/node-pty/linux-pty-fallback.py"
+npmRebuild: false
+files:
+  - "**/*"
+  - "!resources/local-api/**"
+  - "!dist/**/*.test.js"
+  - "!**/*.bak"
+  - "!**/*.jks"
+  - "!**/*.keystore"
+  - "!**/*.p12"
+  - "!**/*.pfx"
+directories:
+  output: ../../../installers
+  buildResources: assets/branding
+extraFiles:
+  - from: ../run-linux.sh
+    to: run-linux.sh
+linux:
+  target:
+    - target: deb
+      arch:
+        - x64
+  executableName: remote-terminal
+  category: Utility
+  icon: assets/branding/remote-terminal-logo-256.png
+  synopsis: Remote Terminal desktop agent
+  description: Remote Terminal desktop agent for paired mobile devices.
+deb:
+  maintainer: Remote Terminal maintainers
+  depends:
+    - python3
+    - libgtk-3-0
+    - libnss3
+    - libxtst6
+    - libxss1
+    - "libasound2 | libasound2t64"
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: assets/branding/remote-terminal-logo.ico
+  requestedExecutionLevel: requireAdministrator
+nsis:
+  oneClick: false
+  perMachine: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Remote Terminal
+  runAfterFinish: true
+  deleteAppDataOnUninstall: false

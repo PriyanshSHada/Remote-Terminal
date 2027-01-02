@@ -21,7 +21,15 @@ export async function runVoiceTurns(ops: VoiceTurnOperations): Promise<void> {
       continue;
     }
     if (transcript.length > 5000) throw new Error('The spoken message is too long. Please try a shorter message.');
-    const reply = await ops.submit(transcript);
+    let reply: string | undefined;
+    try {
+      reply = await ops.submit(transcript);
+    } catch (error) {
+      if (!ops.active()) return;
+      reply = /[\u0900-\u097f]/.test(transcript)
+        ? 'माफ़ कीजिए, उस अनुरोध में गलती हुई। आप फिर से बोल सकते हैं।'
+        : 'Sorry, that request failed. You can speak again.';
+    }
     if (!ops.active()) return;
     if (!ops.visible()) throw new Error('Voice conversation stopped while the app was in the background.');
     const spokenReply = reply || (/[\u0900-\u097f]/.test(transcript)

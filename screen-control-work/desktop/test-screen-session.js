@@ -23,6 +23,7 @@ class Window extends EventEmitter {
   constructor() { super(); this.destroyed = false; }
   async loadURL() { }
   isDestroyed() { return this.destroyed; }
+  getBounds() { return { x: 10, y: 20, width: 20, height: 20 }; }
   destroy() { this.destroyed = true; this.emit('closed'); }
 }
 const electron = {
@@ -47,6 +48,9 @@ const hub = { on(name, handler) { handlers.set(name, handler); }, async send(...
   handlers.get('OnStartScreenShare')('session-1');
   for (let i = 0; i < 20 && !events.some(event => event[0] === 'ScreenShareStarted'); i++) await new Promise(resolve => setTimeout(resolve, 5));
   assert.ok(events.some(event => event[0] === 'ScreenShareStarted'));
+  handlers.get('OnScreenInput')('session-1', { type: 'down', x: .1, y: .1, button: 1 });
+  handlers.get('OnScreenInput')('session-1', { type: 'up', x: .1, y: .1, button: 1 });
+  assert.equal(sentInput.length, 0, 'remote input cannot close the sharing indicator');
   handlers.get('OnScreenInput')('wrong-session', { type: 'move', x: .5, y: .5 });
   assert.equal(sentInput.length, 0);
   handlers.get('OnScreenInput')('session-1', { type: 'down', x: .5, y: .5, button: 1 });

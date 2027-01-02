@@ -2,6 +2,7 @@ import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor
 import { HubConnection, HubConnectionBuilder, HubConnectionState, HttpTransportType, LogLevel } from '@microsoft/signalr';
 import { MessagePackHubProtocol } from '@microsoft/signalr-protocol-msgpack';
 import { normalizeScreenPoint } from './screen-coordinates';
+import { screenFrameState } from './screen-frame';
 import { readControlLayout, moveControl, readMouseSensitivity, moveTrackpadPointer, type ControlId, type ControlLayout } from './screen-layout';
 
 const screenView = registerPlugin<{ setImmersive(options: { enabled: boolean }): Promise<void>; addListener(event: 'exitRequested', callback: () => void): Promise<PluginListenerHandle> }>('ScreenView');
@@ -16,6 +17,9 @@ export class ScreenControl {
   private sessionId = '';
   private request = 0;
   private imageUrl = '';
+  private frame?: Uint8Array;
+  private frameAt = 0;
+  private lastAgentActionAt = 0;
   private status = 'Start sharing to view and control your laptop.';
   private info?: ScreenInfo;
   private sharing = false;
@@ -219,12 +223,15 @@ export class ScreenControl {
     hub.on('ScreenShareStarted', (info: ScreenInfo) => { if (this.hub !== hub) return; this.busy = false; this.sharing = true; this.info = info; this.status = 'Live. Touch the screen to control the laptop.'; this.update(); });
     hub.on('ReceiveScreenFrame', (frame: Uint8Array) => {
       if (this.hub !== hub || !this.sharing || !(frame instanceof Uint8Array) || !frame.byteLength || frame.byteLength > 1024 * 1024) return;
+      const hadFrame = Boolean(this.frame);
       const copy = new Uint8Array(frame);
+      this.frame = copy;
+      this.frameAt = Date.now();
       const next = URL.createObjectURL(new Blob([copy.buffer], { type: 'image/jpeg' }));
       const old = this.imageUrl;
       this.imageUrl = next;
       const image = document.querySelector<HTMLImageElement>('#screen-image');
-      if (image) { image.src = next; } else this.update();
+      if (image) { image.src = next; } else if (!hadFrame) this.update();
       if (old) URL.revokeObjectURL(old);
     });
     hub.on('ScreenShareStopped', () => { if (this.hub === hub) { this.status = 'Screen sharing stopped on the laptop.'; void this.stop(false, true); } });
@@ -251,6 +258,9 @@ export class ScreenControl {
     this.hub = undefined;
     if (this.imageUrl) URL.revokeObjectURL(this.imageUrl);
     this.imageUrl = '';
+    this.frame = undefined;
+    this.frameAt = 0;
+    this.lastAgentActionAt = 0;
     this.sharing = false;
     this.busy = false;
     this.info = undefined;
@@ -260,6 +270,55 @@ export class ScreenControl {
     this.update();
     if (notify && old?.state === HubConnectionState.Connected) await old.send('StopScreenShare', oldSessionId).catch(() => undefined);
     if (old) await old.stop().catch(() => undefined);
+  }
+  async agentScreenshot(): Promise<string> {
+    const deadline = Date.now() + 3000;
+    while (this.sharing && screenFrameState(Boolean(this.frame), this.frameAt, this.lastAgentActionAt) !== 'ready' && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 100));
+    if (!this.sharing) throw new Error('Screen sharing is not active. Start it in the Screen tab and approve it on the PC.');
+    const state = screenFrameState(Boolean(this.frame), this.frameAt, this.lastAgentActionAt);
+    if (state === 'missing') throw new Error('No screen image received. Check whether the Screen tab shows a preview and the PC has approved sharing.');
+    if (state === 'waiting') throw new Error('No new screen image arrived after the last action. The action was sent but its result cannot be verified yet.');
+    if (!this.frame) throw new Error('No screen image received.');
+    const frame = this.frame;
+    const request = this.request;
+    return await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => !this.sharing || this.request !== request ? reject(new Error('Screen sharing stopped.')) : typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('Could not read screen frame.'));
+      reader.onerror = () => reject(new Error('Could not read screen frame.'));
+      reader.readAsDataURL(new Blob([frame.slice().buffer], { type: 'image/jpeg' }));
+    });
+  }
+  async agentAction(args: Record<string, unknown>): Promise<string> {
+    if (!this.sharing || !this.hub || this.hub.state !== HubConnectionState.Connected) throw new Error('Screen sharing is not active.');
+    const action = args.action;
+    let events: Record<string, unknown>[];
+    const coordinate = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
+    if (action === 'click' || action === 'move') {
+      if (!coordinate(args.x) || !coordinate(args.y)) throw new Error('x and y must be numbers between 0 and 1.');
+      if (action === 'click') {
+        const button = args.button ?? 1;
+        if (![1, 2, 3].includes(button as number)) throw new Error('Invalid mouse button.');
+        events = [{ type: 'down', x: args.x, y: args.y, button }, { type: 'up', x: args.x, y: args.y, button }];
+      } else events = [{ type: 'move', x: args.x, y: args.y }];
+    } else if (action === 'scroll' && Number.isInteger(args.delta) && Math.abs(args.delta as number) <= 5 && args.delta !== 0) events = [{ type: 'scroll', delta: args.delta }];
+    else if (action === 'key' && ['Enter','Backspace','Tab','Escape','ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Delete','Home','End','PageUp','PageDown'].includes(args.key as string)) events = [{ type: 'key', key: args.key }];
+    else if (action === 'hotkey' && ['A','C','V','X','Z'].includes(args.key as string)) events = [{ type: 'hotkey', key: args.key }];
+    else if (action === 'text' && typeof args.text === 'string' && args.text.length > 0 && args.text.length <= 256 && !/[\x00-\x1f\x7f]/.test(args.text) && (this.info?.platform !== 'linux' || !/[^\x20-\x7e]/.test(args.text))) events = [{ type: 'text', text: args.text }];
+    else throw new Error('Invalid or unsupported screen action.');
+    const hub = this.hub;
+    for (const event of events) {
+      if (!this.sharing || this.hub !== hub || hub.state !== HubConnectionState.Connected) throw new Error('Screen sharing stopped.');
+      await hub.send('SendScreenInput', this.sessionId, event);
+    }
+    this.lastAgentActionAt = Date.now();
+    return 'Input sent; inspect a fresh screen frame to verify the outcome.';
+  }
+  isSharing(): boolean { return this.sharing && this.hub?.state === HubConnectionState.Connected; }
+  agentStatus(): string {
+    if (this.sharing && this.frame) return 'Screen connected; showing the last received image';
+    if (this.sharing) return 'Screen connected; waiting for a recent frame';
+    if (this.busy) return 'Waiting for desktop approval';
+    return this.status;
   }
   isActive(): boolean { return this.busy || this.sharing; }
 }

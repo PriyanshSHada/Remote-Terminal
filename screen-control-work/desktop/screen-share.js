@@ -69,7 +69,7 @@ function createWaylandWorker(onFrame, onFailure) {
         let message;
         try { message = JSON.parse(line); } catch { continue; }
         if (message.type === 'ready') finish(undefined, message);
-        else if (message.type === 'frame' && settled && typeof message.data === 'string') onFrame(message.data);
+        else if (message.type === 'frame' && typeof message.data === 'string') onFrame(message.data);
         else if (message.type === 'error') { const error = new Error(String(message.message || 'Wayland sharing failed.')); if (!settled) finish(error); else if (!stopping) onFailure(error); }
       }
     });
@@ -101,14 +101,19 @@ function createScreenShareController(hub) {
     let worker;
     try {
       if (process.platform === 'linux' && (process.env.XDG_SESSION_TYPE?.toLowerCase() === 'wayland' || (!process.env.XDG_SESSION_TYPE && process.env.WAYLAND_DISPLAY))) {
-        let sending = false;
+        let sending = false, announced = false, pendingFrame;
         const failure = error => { if (active?.worker === worker) { void hub.send('ScreenShareError', sessionId, error.message).catch(() => {}).finally(() => stop(false)); } };
-        worker = createWaylandWorker(data => {
-          if (active?.worker !== worker || sending) return;
+        const flushFrame = () => {
+          if (!announced || active?.worker !== worker || sending || !pendingFrame) return;
+          const data = pendingFrame; pendingFrame = undefined;
           const bytes = Buffer.from(data, 'base64');
           if (!bytes.length || bytes.length > MAX_FRAME) return;
           sending = true;
-          void hub.send('ScreenFrame', sessionId, new Uint8Array(bytes)).catch(failure).finally(() => { sending = false; });
+          void hub.send('ScreenFrame', sessionId, new Uint8Array(bytes)).catch(failure).finally(() => { sending = false; flushFrame(); });
+        };
+        worker = createWaylandWorker(data => {
+          pendingFrame = data;
+          flushFrame();
         }, failure);
         pendingWorker = worker;
         const info = await worker.ready;
@@ -122,6 +127,8 @@ function createScreenShareController(hub) {
         await window.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent('<!doctype html><title>Screen sharing</title><body style="font:16px system-ui;background:#102030;color:white;padding:16px"><strong>Screen sharing is active</strong><p>Your paired phone can view and control this display.</p><button onclick="window.close()">Stop sharing</button></body>'));
         if (active !== state) return;
         await hub.send('ScreenShareStarted', sessionId, { name: 'Wayland display', width: info.width, height: info.height, platform: 'linux' });
+        announced = true;
+        flushFrame();
         return;
       }
       const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 1280, height: 720 } });
@@ -179,6 +186,20 @@ function createScreenShareController(hub) {
     if (!display) { void hub.send('ScreenShareError', sessionId, 'The shared display was disconnected.').catch(() => {}).finally(() => stop(false)); return; }
     const input = validateInput(event, display, point => !state.wayland && typeof screen.dipToScreenPoint === 'function' ? screen.dipToScreenPoint(point) : point);
     if (!input) return;
+    if (event.type === 'down' || event.type === 'up') {
+      state.blockedButtons ||= new Set();
+      if (event.type === 'up' && state.blockedButtons.delete(event.button)) return;
+      // Check in Electron's logical display coordinates, before native input scaling.
+      // This only blocks remote presses; local controls can always stop sharing.
+      if (event.type === 'down' && state.window && !state.window.isDestroyed()) {
+        const point = mapPoint(display, event.x, event.y);
+        const bounds = state.window.getBounds();
+        if (point && point.x >= bounds.x && point.x < bounds.x + bounds.width && point.y >= bounds.y && point.y < bounds.y + bounds.height) {
+          state.blockedButtons.add(event.button);
+          return;
+        }
+      }
+    }
     if (input.type === 'move') { const now = Date.now(); if (now - state.lastInputAt < 25) return; state.lastInputAt = now; }
     if (['down', 'up'].includes(input.type)) { state.worker.send({ type: 'move', x: input.x, y: input.y }); state.worker.send({ type: input.type, button: input.button }); }
     else state.worker.send(input);

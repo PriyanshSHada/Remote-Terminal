@@ -12,7 +12,8 @@ import { runCodingAgent, type AgentMessage, type ApiProtocol, type CompleteChat,
 import { TerminalOutputSanitizer } from './terminal-output';
 import { formatRate, parseSystemSample, type SystemSample } from './system-usage';
 import { runVoiceTurns } from './voice-turns';
-import { buildCompletionCommand, findCommandCompletion } from './agent-command';
+import { speechText } from './speech-text';
+import { buildCompletionCommand, findCommandCompletion, hasDesktopCommandBlock } from './agent-command';
 import { ScreenControl } from './screen-control';
 
 type Status = 'online' | 'offline' | 'connecting';
@@ -86,11 +87,13 @@ type RemoteDownloadsPlugin = {
   saveBase64(options: { filename: string; data: string }): Promise<{ uri: string; savedFileName: string }>;
 };
 type VoiceConversationPlugin = {
+  startBackgroundSession(): Promise<void>;
+  stopBackgroundSession(): Promise<void>;
   listen(options?: { continuous?: boolean; interruptSpeech?: boolean; language?: string }): Promise<{ text: string }>;
   cancelListening(): Promise<void>;
   speak(options: { text: string }): Promise<{ completed: boolean; interrupted?: boolean }>;
   stopSpeaking(): Promise<void>;
-  canInterruptByVoice(): Promise<{ available: boolean }>;
+  canInterruptByVoice(): Promise<{ available: boolean; headphones?: boolean }>;
 };
 
 const DEFAULT_BACKEND_URL = 'https://p01--render-backend--xqlzxs8pdyk7.code.run';
@@ -183,6 +186,7 @@ let aiKeyConfigured = false;
 let nativeAiAvailable = false;
 let agentRunning = false;
 let agentGeneration = 0;
+const interruptedVoiceTasks = new Map<number, 'timeout' | 'disconnected' | 'blocked'>();
 let agentProgressText = '';
 let agentStartedAt = 0;
 let agentElapsedTimer: number | undefined;
@@ -201,6 +205,7 @@ let aiConversation: ChatEntry[] = [];
 const aiConversationBySession = new Map<string, ChatEntry[]>();
 let agentDraft = '';
 let agentConsent = store.aiDataConsent !== false;
+let agentScreenEnabled = false;
 let voiceListening = false;
 let voiceReplies = false;
 let voiceStatus = '';
@@ -236,7 +241,7 @@ let fileTransferStatus = '';
 
 const app = document.querySelector<HTMLDivElement>('#app');
 if (!app) throw new Error('App root element #app was not found.');
-const screenControl = new ScreenControl(() => { if (tab === 'screen' && current()) render(); });
+const screenControl = new ScreenControl(() => { if ((tab === 'screen' || tab === 'agent') && current()) render(); });
 const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]') ?? document.head.appendChild(document.createElement('link'));
 favicon.rel = 'icon';
 favicon.href = faviconUrl;
@@ -351,7 +356,7 @@ function agentProgressView(): string {
 function agentConversationView(): string {
   return `<section class="panel agent-activity"><div class="agent-activity-heading"><div><p class="eyebrow">CONVERSATION</p><h3>Chat</h3></div><div>${aiConversation.length ? `<span>${aiConversation.length} updates</span><button type="button" class="text-button" data-a="clear-agent-context" ${agentRunning ? 'disabled' : ''}>Clear</button>` : ''}</div></div><div class="agent-transcript" id="agent-transcript" aria-live="polite">${aiConversation.map((entry, index) => {
     const errorClass = entry.role === 'status' && /^(Agent stopped with an error:|Tool failed:)/.test(entry.text) ? ' error' : '';
-    return `<article class="chat-entry ${entry.role}${errorClass}"><div class="chat-entry-heading"><strong>${entry.role === 'user' ? 'You' : entry.role === 'assistant' ? 'Agent' : 'Status'}</strong>${entry.role === 'assistant' && Capacitor.isNativePlatform() ? `<button type="button" class="chat-speak" data-a="speak-message" data-index="${index}" aria-label="Read agent message aloud" ${voiceMode ? 'disabled' : ''}>Listen</button>` : ''}</div><p>${escapeHtml(entry.text)}</p></article>`;
+    return `<article class="chat-entry ${entry.role}${errorClass}"><div class="chat-entry-heading"><strong>${entry.role === 'user' ? 'You' : entry.role === 'assistant' ? 'Jack' : 'Status'}</strong>${entry.role === 'assistant' && Capacitor.isNativePlatform() ? `<button type="button" class="chat-speak" data-a="speak-message" data-index="${index}" aria-label="Read Jack's message aloud" ${voiceMode ? 'disabled' : ''}>Listen</button>` : ''}</div><p>${escapeHtml(entry.text)}</p></article>`;
   }).join('') || '<div class="agent-empty"><span aria-hidden="true">✦</span><strong>Start a conversation</strong><p>Type or speak a message. Your conversation stays here while the app is open.</p></div>'}</div></section>`;
 }
 
@@ -360,16 +365,17 @@ function agentPage(session: Session): string {
   const apiStatus = !nativeAiAvailable ? 'Open the Android app to set up AI'
     : aiKeyConfigured ? 'API key saved securely' : 'API key needed';
   const providerName = store.aiProtocol === 'anthropic' ? 'Anthropic Messages' : 'OpenAI-compatible';
-  return `<section class="agent-intro"><div class="agent-intro-heading"><div><p class="eyebrow">AI AGENT</p><h2>Chat with your agent</h2></div>${pill(session.status)}</div><p>Ask a question or work on your desktop.</p></section>
+  return `<section class="agent-intro"><div class="agent-intro-heading"><div><p class="eyebrow">AI AGENT</p><h2>Chat with Jack</h2></div>${pill(session.status)}</div><p>Ask a question or work on your desktop.</p></section>
     ${agentProgressView()}${pendingActionView()}${runningCommandView()}${agentConversationView()}
     <form id="agent-form" class="panel agent-form"><div class="agent-task-heading"><p class="eyebrow">YOUR MESSAGE</p><h3>Send a message</h3></div>
       <div class="agent-task-workspace"><span>Workspace</span><code>${escapeHtml(workspace || 'Not selected')}</code><button type="button" class="text-button" data-a="browse-root">Choose</button></div>
       <label class="agent-task-label"><span class="visually-hidden">Your message</span><textarea id="agent-task" rows="3" maxlength="5000" placeholder="Ask a question or describe a task…">${escapeHtml(agentDraft)}</textarea></label>
-      <div class="voice-conversation"><button type="button" class="${voiceMode ? 'danger' : 'primary'} voice-conversation-button" data-a="voice-mode" ${!Capacitor.isNativePlatform() || (!voiceMode && agentRunning) ? 'disabled' : ''}>${voiceMode ? '■ Stop voice conversation' : '🎙 Start voice conversation'}</button>${voiceMode && voiceSpeaking ? '<button type="button" class="secondary voice-conversation-button" data-a="voice-interrupt">Interrupt and speak</button>' : ''}<p>Messages send automatically. The agent replies aloud and keeps listening through pauses. Use wired headphones to interrupt by speaking.</p></div>
+      <div class="voice-conversation"><button type="button" class="${voiceMode ? 'danger' : 'primary'} voice-conversation-button" data-a="voice-mode" ${!Capacitor.isNativePlatform() || (!voiceMode && agentRunning) ? 'disabled' : ''}>${voiceMode ? '■ Stop voice conversation' : '🎙 Start voice conversation'}</button>${voiceMode && voiceSpeaking ? '<button type="button" class="secondary voice-conversation-button" data-a="voice-interrupt">Interrupt and speak</button>' : ''}<p>Jack listens again after each reply. Use headphones to interrupt by speaking, or use the interrupt button on speaker.</p></div>
       <label class="voice-language">Voice language<select id="voice-language" ${voiceMode || voiceListening ? 'disabled' : ''}><option value="" ${!store.voiceLanguage ? 'selected' : ''}>Device default</option><option value="hi-IN" ${store.voiceLanguage === 'hi-IN' ? 'selected' : ''}>हिन्दी (Hindi)</option><option value="en-IN" ${store.voiceLanguage === 'en-IN' ? 'selected' : ''}>English (India)</option></select></label>
       <button type="button" class="secondary agent-auto-toggle" data-a="agent-auto" aria-pressed="${store.autoAgentActions !== false}" ${agentRunning ? 'disabled' : ''}>${store.autoAgentActions !== false ? 'Automatic desktop actions on' : 'Desktop actions require approval'}</button><p class="voice-hint">${store.autoAgentActions !== false ? 'The agent can run commands and change workspace files without asking each time. Use Stop task to interrupt.' : 'The agent will ask before running commands or changing files.'}</p>
       <div class="voice-controls"><button type="button" class="secondary voice-mic ${voiceListening && !voiceMode ? 'listening' : ''}" data-a="voice-listen" ${!Capacitor.isNativePlatform() || agentRunning || voiceMode ? 'disabled' : ''}>${voiceListening && !voiceMode ? '■ Stop listening' : '🎙 Dictate'}</button><button type="button" class="secondary voice-toggle" data-a="voice-replies" aria-pressed="${voiceReplies}" ${!Capacitor.isNativePlatform() || voiceMode ? 'disabled' : ''}>${voiceReplies ? '🔊 Replies on' : '🔇 Replies off'}</button><button type="button" class="text-button" data-a="voice-stop-speech" ${!Capacitor.isNativePlatform() || voiceMode ? 'disabled' : ''}>Stop audio</button></div>
       <p class="voice-hint" role="status">${escapeHtml(voiceStatus || (Capacitor.isNativePlatform() ? 'Dictate lets you review text first. Your device’s speech service may use the internet.' : 'Voice conversation is available in the Android app.'))}</p>
+      <label class="consent"><input id="ai-screen-consent" type="checkbox" ${agentScreenEnabled ? 'checked' : ''} ${agentRunning ? 'disabled' : ''}><span><strong>Allow AI to view and control the shared screen</strong><small>${escapeHtml(screenControl.agentStatus())}. Start sharing in the Screen tab and approve on the PC. Screenshots will be sent to ${escapeHtml(providerName)} when this is enabled. Screen actions require automatic desktop actions.</small></span></label>
       <label class="consent"><input id="ai-data-consent" type="checkbox" ${agentConsent ? 'checked' : ''} ${voiceMode ? 'disabled' : ''}><span><strong>Allow messages and project context to be sent to the AI provider</strong><small>Your messages, selected files, and command output may be shared with ${escapeHtml(providerName)}.</small></span></label>
       <div class="agent-submit-row"><button class="primary agent-submit" ${agentRunning || voiceListening || voiceMode ? 'disabled' : ''}>${agentRunning ? 'Agent working…' : 'Send message'}</button><button type="button" class="secondary" data-a="stop-agent" ${agentRunning ? '' : 'disabled'}>Stop task</button></div>
     </form>
@@ -698,7 +704,7 @@ function sessionPageFor(session: Session): string {
           : sessionPage(session);
   return head(`<section class="session-header"><button class="back" data-a="home" aria-label="Back to saved desktops">‹</button><div><p class="eyebrow">${escapeHtml(session.os)} DESKTOP</p><h1>${escapeHtml(session.name)}</h1><p class="session-meta">${escapeHtml(session.host)} · ${pill(session.status)}</p></div><button class="danger" data-a="leave">Disconnect</button></section>
     ${session.connectionError ? `<p class="error connection-error">${escapeHtml(session.connectionError)}</p>` : ''}
-    <nav class="tabs" aria-label="Session navigation">${(['terminal', 'screen', 'agent', 'files', 'tools', 'session'] as Tab[]).map(name => `<button type="button" data-a="tab" data-tab="${name}" aria-current="${tab === name ? 'page' : 'false'}" class="${tab === name ? 'selected' : ''}"><span class="tab-icon">${tabIcon(name)}</span><span class="tab-label">${name === 'agent' ? 'AI Agent' : name[0].toUpperCase() + name.slice(1)}</span></button>`).join('')}</nav>${content}`, 'session-shell');
+    <nav class="tabs" aria-label="Session navigation">${(['terminal', 'screen', 'agent', 'files', 'tools', 'session'] as Tab[]).map(name => `<button type="button" data-a="tab" data-tab="${name}" aria-current="${tab === name ? 'page' : 'false'}" class="${tab === name ? 'selected' : ''}"><span class="tab-icon">${tabIcon(name)}</span><span class="tab-label">${name === 'agent' ? 'Jack' : name[0].toUpperCase() + name.slice(1)}</span></button>`).join('')}</nav>${content}`, 'session-shell');
 }
 
 function render(): void {
@@ -775,6 +781,18 @@ function appendOutput(chunk: string): void {
   }
   const run = runningCommand;
   if (run?.marker) {
+    if (hasDesktopCommandBlock(run.output)) {
+      if (run.timer !== undefined) window.clearTimeout(run.timer);
+      runningCommand = undefined;
+      if (voiceMode) interruptedVoiceTasks.set(agentGeneration, 'blocked');
+      agentGeneration += 1;
+      agentRunning = false;
+      clearAgentProgress();
+      if (!voiceMode) releaseBackgroundSession();
+      run.resolve('The desktop blocked this command; it was not run.');
+      addConversation('status', 'The desktop blocked this command. The task stopped; no further actions were run.');
+      return;
+    }
     const completion = findCommandCompletion(run.output, run.marker);
     if (completion !== undefined) {
       if (run.timer !== undefined) window.clearTimeout(run.timer);
@@ -798,10 +816,11 @@ async function executeAutomaticCommand(command: string, reason: string, allowed:
     const timer = window.setTimeout(() => {
       if (runningCommand?.marker !== marker) return;
       runningCommand = undefined;
+      if (voiceMode) interruptedVoiceTasks.set(agentGeneration, 'timeout');
       agentGeneration += 1;
       agentRunning = false;
       clearAgentProgress();
-      if (voiceMode) stopVoiceMode('The command did not report completion. Voice conversation stopped.');
+      if (!voiceMode) releaseBackgroundSession();
       addConversation('status', 'Command timed out. It may still be running on the desktop; the agent stopped and did not run further actions.');
       resolve('The command did not report completion and may still be running. The agent stopped.');
       render();
@@ -829,10 +848,11 @@ function abortAutomaticCommand(message: string): void {
   if (!run?.marker) return;
   if (run.timer !== undefined) window.clearTimeout(run.timer);
   runningCommand = undefined;
+  if (voiceMode) interruptedVoiceTasks.set(agentGeneration, 'disconnected');
   agentGeneration += 1;
   agentRunning = false;
   clearAgentProgress();
-  if (voiceMode) stopVoiceMode(message);
+  if (!voiceMode) releaseBackgroundSession();
   run.resolve(message);
   addConversation('status', message);
 }
@@ -1109,11 +1129,20 @@ async function connect(session: Session, initialPairing?: PairingResponse): Prom
     });
     activeTerminalHub.onreconnected(() => {
       if (terminalHub !== activeTerminalHub) return;
-      session.status = 'online';
-      session.connectionError = undefined;
-      save();
-      render();
-      if (tab === 'tools' && utilityTab === 'system') void checkSystemSharing();
+      void activeTerminalHub.invoke('ActivateSession', session.id, store.deviceName).then(() => {
+        if (terminalHub !== activeTerminalHub) return;
+        session.status = 'online';
+        session.connectionError = undefined;
+        save();
+        render();
+        if (tab === 'tools' && utilityTab === 'system') void checkSystemSharing();
+      }).catch(error => {
+        if (terminalHub !== activeTerminalHub) return;
+        session.status = 'offline';
+        session.connectionError = `Desktop could not reconnect: ${error instanceof Error ? error.message : String(error)}`;
+        save();
+        render();
+      });
     });
     activeTerminalHub.onclose(() => {
       if (terminalHub !== activeTerminalHub) return;
@@ -1780,13 +1809,20 @@ async function speakAgentMessage(text: string): Promise<void> {
   const hint = document.querySelector<HTMLElement>('.voice-hint');
   if (hint) hint.textContent = voiceStatus;
   try {
-    await voiceConversation.speak({ text });
+    const spokenText = speechText(text);
+    if (spokenText) await voiceConversation.speak({ text: spokenText });
     voiceStatus = 'Audio finished.';
   } catch (error) {
     voiceStatus = error instanceof Error ? error.message : String(error);
   }
   const currentHint = document.querySelector<HTMLElement>('.voice-hint');
   if (currentHint) currentHint.textContent = voiceStatus;
+}
+
+function releaseBackgroundSession(): void {
+  if (agentRunning || voiceMode) return;
+  if (document.hidden && screenControl.isActive()) void screenControl.stop();
+  if (Capacitor.isNativePlatform()) void voiceConversation.stopBackgroundSession().catch(() => undefined);
 }
 
 function stopVoiceMode(message = 'Voice conversation stopped.'): void {
@@ -1800,6 +1836,7 @@ function stopVoiceMode(message = 'Voice conversation stopped.'): void {
     void voiceConversation.cancelListening().catch(() => undefined);
     void voiceConversation.stopSpeaking().catch(() => undefined);
   }
+  releaseBackgroundSession();
   if (tab === 'agent') render();
 }
 
@@ -1808,22 +1845,24 @@ async function playVoiceReply(reply: string, active: () => boolean): Promise<boo
   voiceInterruptRequested = false;
   voiceStatus = reply.length > 4000 ? 'Speaking the first part of the reply…' : 'Speaking the reply…';
   render();
-  const playback = voiceConversation.speak({ text: reply }).then(
+  const spokenText = speechText(reply);
+  if (!spokenText) { voiceSpeaking = false; return true; }
+  const playback = voiceConversation.speak({ text: spokenText }).then(
     value => ({ kind: 'playback' as const, value }),
     error => ({ kind: 'playback-error' as const, error })
   );
-  let headset = false;
-  try { headset = (await voiceConversation.canInterruptByVoice()).available; } catch { /* Button interruption remains available. */ }
+  let canInterrupt = false;
+  try { canInterrupt = (await voiceConversation.canInterruptByVoice()).available; } catch { /* Button interruption remains available. */ }
   if (!active()) return false;
-  if (headset) {
-    voiceStatus = 'Speaking. You can interrupt by speaking with wired headphones connected.';
+  if (canInterrupt) {
+    voiceStatus = 'Speaking. You can interrupt by speaking.';
     render();
   } else {
-    voiceStatus = 'Speaking. Connect wired headphones for automatic voice interruption.';
+    voiceStatus = 'Speaking. Use headphones to interrupt by voice, or tap Interrupt and speak.';
     render();
   }
   try {
-    while (headset && active()) {
+    while (canInterrupt && active()) {
       const recognition = voiceConversation.listen({ continuous: true, interruptSpeech: true, language: store.voiceLanguage || undefined }).then(
         value => ({ kind: 'recognition' as const, value }),
         error => ({ kind: 'recognition-error' as const, error })
@@ -1841,7 +1880,7 @@ async function playVoiceReply(reply: string, active: () => boolean): Promise<boo
         continue;
       }
       if (result.kind === 'recognition-error') {
-        headset = false;
+        canInterrupt = false;
         voiceStatus = 'Automatic interruption unavailable. Use Interrupt and speak.';
         render();
         break;
@@ -1880,20 +1919,37 @@ async function runVoiceConversation(): Promise<void> {
   const sessionId = current()?.id;
   if (!sessionId) return;
   const generation = ++voiceModeGeneration;
-  const activeConversation = () => voiceMode && generation === voiceModeGeneration && current()?.id === sessionId && tab === 'agent';
+  const activeConversation = () => voiceMode && generation === voiceModeGeneration && current()?.id === sessionId && (tab === 'agent' || tab === 'screen');
   voiceMode = true;
+  let recognitionFailures = 0;
   try {
+    await voiceConversation.startBackgroundSession();
+    if (!activeConversation()) {
+      await voiceConversation.stopBackgroundSession();
+      return;
+    }
     await voiceConversation.stopSpeaking();
     await runVoiceTurns({
       active: activeConversation,
-      visible: () => !document.hidden,
+      visible: () => true,
       listen: async () => {
         voiceListening = true;
         voiceStatus = 'Listening… Speak your message.';
         render();
-        const result = await voiceConversation.listen({ continuous: true, language: store.voiceLanguage || undefined });
-        voiceListening = false;
-        return result.text;
+        try {
+          const result = await voiceConversation.listen({ continuous: true, language: store.voiceLanguage || undefined });
+          recognitionFailures = 0;
+          return result.text;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (!activeConversation() || !/microphone could not record|recognition could not connect|recognition stopped/i.test(message) || ++recognitionFailures > 3) throw error;
+          voiceStatus = `${message} Retrying voice input…`;
+          render();
+          await new Promise<void>(resolve => window.setTimeout(resolve, 2000));
+          return '';
+        } finally {
+          voiceListening = false;
+        }
       },
       submit: async transcript => {
         voiceStatus = 'Sending your message…';
@@ -2049,6 +2105,17 @@ function recentAgentContext(): string {
 
 async function executeAgentTool(name: string, args: Record<string, unknown>, automatic: boolean, allowed: () => boolean): Promise<string> {
   if (!allowed()) throw new Error('The agent was stopped.');
+  if (name === 'view_screen' || name === 'screen_action') {
+    if (!agentScreenEnabled) throw new Error('AI screen access is not enabled.');
+    if (name === 'view_screen') {
+      const image = await screenControl.agentScreenshot();
+      if (!allowed() || !agentScreenEnabled) throw new Error('The agent was stopped.');
+      return `SCREEN_JPEG:${image}`;
+    }
+    if (!automatic) throw new Error('Enable automatic desktop actions to use AI screen controls.');
+    if (!allowed()) throw new Error('The agent was stopped.');
+    return await screenControl.agentAction(args);
+  }
   if (name === 'play_youtube_music') {
     const query = requireString(args, 'query', 300).replace(/[\r\n\x00]/g, ' ').trim();
     if (!query) throw new Error('Enter a song, artist, or music search to play on YouTube.');
@@ -2172,14 +2239,14 @@ async function startCodingTask(event?: SubmitEvent, spokenTask?: string, stillAc
   const session = current();
   const taskInput = document.querySelector<HTMLTextAreaElement>('#agent-task');
   const consent = document.querySelector<HTMLInputElement>('#ai-data-consent');
-  if (!session || !taskInput || agentRunning || voiceListening) return;
-  const task = (spokenTask ?? taskInput.value).trim();
+  if (!session || (spokenTask === undefined && !taskInput) || agentRunning || voiceListening) return;
+  const task = (spokenTask ?? taskInput?.value ?? '').trim();
   if (!task) {
     addConversation('status', 'Enter a task for the agent first.');
     document.querySelector<HTMLTextAreaElement>('#agent-task')?.focus();
     return;
   }
-  if (!consent?.checked) {
+  if (!(spokenTask === undefined ? consent?.checked : agentConsent)) {
     addConversation('status', 'Confirm that the task, selected source files, and terminal output may be sent to your AI provider.');
     return;
   }
@@ -2210,12 +2277,21 @@ async function startCodingTask(event?: SubmitEvent, spokenTask?: string, stillAc
   render();
   let lastReply = '';
   try {
+    let initialScreen = '';
+    if (agentScreenEnabled) {
+      addConversation('status', 'Getting the live screen frame for your AI provider…');
+      initialScreen = await screenControl.agentScreenshot();
+      if (generation !== agentGeneration || current()?.id !== session.id) return;
+    }
     await runCodingAgent(
       task,
       workspace,
       session.os,
       { protocol: store.aiProtocol, baseUrl: store.aiBaseUrl, model: store.aiModel },
-      request => aiProvider.completeChat(request),
+      request => {
+        if (agentScreenEnabled && !screenControl.isSharing()) throw new Error('Screen sharing stopped. Start it again before sending screen images to the AI.');
+        return aiProvider.completeChat(request);
+      },
       (name, args) => desktopConnected ? executeAgentTool(name, args, automaticActions, () => agentRunning && generation === agentGeneration && current()?.id === session.id) : Promise.reject(new Error('Reconnect the desktop before using desktop tools.')),
       message => {
         agentProgressText = message;
@@ -2225,8 +2301,21 @@ async function startCodingTask(event?: SubmitEvent, spokenTask?: string, stillAc
       () => generation !== agentGeneration,
       recentContext,
       desktopConnected,
-      automaticActions
+      automaticActions,
+      agentScreenEnabled,
+      initialScreen,
+      spokenTask !== undefined
     );
+    const interruption = interruptedVoiceTasks.get(generation);
+    if (interruption && stillActive()) {
+      const hindi = /[\u0900-\u097f]/.test(task) || store.voiceLanguage === 'hi-IN';
+      if (interruption === 'blocked') return hindi
+        ? 'डेस्कटॉप ने कमांड को रोक दिया, इसलिए वह नहीं चली। अब आप क्या करना चाहेंगे?'
+        : 'The desktop blocked that command, so it did not run. What would you like to do?';
+      return interruption === 'timeout'
+        ? (hindi ? 'कमांड का परिणाम समय पर नहीं मिला। वह अभी भी चल रही हो सकती है। मैं दोबारा नहीं चलाऊँगा। आप क्या करना चाहेंगे?' : 'The command did not finish in time and may still be running. I will not run it again. What would you like to do?')
+        : (hindi ? 'डेस्कटॉप से कनेक्शन टूट गया। कमांड अभी भी चल रही हो सकती है। मैं उसे दोबारा नहीं चलाऊँगा।' : 'The desktop connection was interrupted. The command may still be running, so I will not run it again.');
+    }
     if (generation === agentGeneration) {
       addConversation('status', 'Agent finished this task.');
       if (spokenTask === undefined && voiceReplies && lastReply && tab === 'agent' && !document.hidden) void speakAgentMessage(lastReply);
@@ -2235,8 +2324,10 @@ async function startCodingTask(event?: SubmitEvent, spokenTask?: string, stillAc
   } catch (error) {
     if (generation === agentGeneration) addConversation('status', `Agent stopped with an error: ${error instanceof Error ? error.message : String(error)}`);
   } finally {
+    interruptedVoiceTasks.delete(generation);
     if (generation === agentGeneration) {
       agentRunning = false;
+      releaseBackgroundSession();
       clearAgentProgress();
       render();
       scrollToAgentTranscript();
@@ -2301,6 +2392,7 @@ async function stopAgent(): Promise<void> {
   if (Capacitor.isNativePlatform()) void voiceConversation.stopSpeaking().catch(() => undefined);
   agentGeneration += 1;
   agentRunning = false;
+  releaseBackgroundSession();
   clearAgentProgress();
   if (pendingAction) rejectPendingAction();
   if (runningCommand) {
@@ -2420,7 +2512,7 @@ async function testAiProvider(): Promise<void> {
       messages: [{ role: 'user', content: 'Reply with the single word OK.' }],
       tools: []
     });
-    const reply = response.choices?.[0]?.message?.content?.trim();
+    const reply = (typeof response.choices?.[0]?.message?.content === 'string' ? response.choices[0].message.content.trim() : '');
     if (!reply) throw new Error('The API returned no text. Check that the model supports Chat Completions.');
     apiTestStatus = `Connection successful: ${reply.slice(0, 180)}`;
   } catch (error) {
@@ -2507,8 +2599,8 @@ function bind(): void {
       } else if (action === 'leave') {
         void leaveSession().catch(error => console.error('Unable to leave session', error));
       } else if (action === 'tab') {
-        if (tab === 'screen' && element.dataset.tab !== 'screen' && screenControl.isActive()) void screenControl.stop();
-        if (tab === 'agent' && element.dataset.tab !== 'agent') {
+        if ((tab === 'screen' && element.dataset.tab !== 'screen' && element.dataset.tab !== 'agent' || tab === 'agent' && element.dataset.tab !== 'screen' && element.dataset.tab !== 'agent') && screenControl.isActive()) void screenControl.stop();
+        if (tab === 'agent' && element.dataset.tab !== 'agent' && element.dataset.tab !== 'screen') {
           if (voiceMode) stopVoiceMode();
           if (voiceListening) void stopVoiceInput();
           if (Capacitor.isNativePlatform()) void voiceConversation.stopSpeaking().catch(() => undefined);
@@ -2533,7 +2625,7 @@ function bind(): void {
         else if (session && session.status === 'online' && sessionToken) {
           const sessionId = session.id;
           void screenControl.start(normalizeRelayUrl(session.serverUrl || store.serverUrl), sessionId, () => sessionToken,
-            () => tab === 'screen' && current()?.id === sessionId && !document.hidden);
+            () => (tab === 'screen' || tab === 'agent') && current()?.id === sessionId && !document.hidden);
         }
       } else if (action === 'clear-agent-context') {
         if (!agentRunning) {
@@ -2800,6 +2892,7 @@ function bind(): void {
   document.querySelector<HTMLTextAreaElement>('#agent-task')?.addEventListener('input', event => {
     agentDraft = (event.currentTarget as HTMLTextAreaElement).value;
   });
+  document.querySelector<HTMLInputElement>('#ai-screen-consent')?.addEventListener('change', event => { agentScreenEnabled = (event.currentTarget as HTMLInputElement).checked; });
   document.querySelector<HTMLInputElement>('#ai-data-consent')?.addEventListener('change', event => {
     agentConsent = (event.currentTarget as HTMLInputElement).checked;
     store.aiDataConsent = agentConsent;
@@ -2951,7 +3044,7 @@ if (startupSession) {
   void connect(startupSession).catch(error => console.error('Unable to reconnect to the saved desktop on startup', error));
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden && screenControl.isActive()) void screenControl.stop();
+  if (document.hidden && screenControl.isActive() && !voiceMode && !agentRunning) void screenControl.stop();
   const session = current();
   if (document.visibilityState === 'visible' && session && session.status !== 'connecting' &&
       terminalHub?.state !== HubConnectionState.Connected) {

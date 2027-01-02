@@ -80,3 +80,18 @@ test('continues the conversation after a request fails', async () => {
   assert.match(events[1], /माफ़ कीजिए/);
   assert.deepEqual(events.slice(2), ['send try again', 'speak Done']);
 });
+
+test('keeps listening after a submission throws', async () => {
+  let active = true;
+  let turns = 0;
+  const events = [];
+  await runVoiceTurns({
+    active: () => active, visible: () => true,
+    listen: async () => ++turns === 1 ? 'run command' : 'hello again',
+    submit: async text => { events.push(`send ${text}`); if (turns === 1) throw new Error('command failed'); return 'ready'; },
+    speak: async text => { events.push(`speak ${text}`); return true; },
+    wait: async () => { if (turns === 2) active = false; }
+  });
+  assert.match(events[1], /request failed/i);
+  assert.deepEqual(events.slice(2), ['send hello again', 'speak ready']);
+});

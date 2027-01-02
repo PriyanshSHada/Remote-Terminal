@@ -8,11 +8,13 @@ import android.media.AudioDeviceInfo;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import androidx.core.content.ContextCompat;
 import android.speech.RecognitionListener;
 import android.speech.RecognizerIntent;
 import android.speech.SpeechRecognizer;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
+import android.speech.tts.Voice;
 
 import com.getcapacitor.JSObject;
 import com.getcapacitor.PermissionState;
@@ -35,6 +37,8 @@ public class VoiceConversationPlugin extends Plugin {
     private PluginCall permissionCall;
     private PluginCall deferredListen;
     private boolean activityPaused;
+    private boolean backgroundSession;
+    private PluginCall sessionPermissionCall;
     private long recognitionGeneration;
     private TextToSpeech speech;
     private boolean speechReady;
@@ -43,13 +47,15 @@ public class VoiceConversationPlugin extends Plugin {
     private PluginCall speakingCall;
     private String utteranceId;
 
-    @SuppressWarnings("deprecation")
     private boolean hasHeadset() {
         AudioManager audio = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
         try {
-            if (audio == null || !audio.isWiredHeadsetOn()) return false;
+            if (audio == null) return false;
             for (AudioDeviceInfo device : audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
-                if (device.getType() == AudioDeviceInfo.TYPE_WIRED_HEADSET || device.getType() == AudioDeviceInfo.TYPE_WIRED_HEADPHONES) return true;
+                int type = device.getType();
+                if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                    || type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+                    || type == AudioDeviceInfo.TYPE_USB_HEADSET || type == AudioDeviceInfo.TYPE_BLE_HEADSET) return true;
             }
             return false;
         } catch (SecurityException error) {
@@ -58,9 +64,47 @@ public class VoiceConversationPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void startBackgroundSession(PluginCall call) {
+        if (getPermissionState("microphone") != PermissionState.GRANTED) {
+            if (sessionPermissionCall != null) { call.reject("Microphone permission request is already active."); return; }
+            sessionPermissionCall = call;
+            requestPermissionForAlias("microphone", call, "sessionMicrophoneResult");
+            return;
+        }
+        beginBackgroundSession(call);
+    }
+
+    @PermissionCallback
+    private void sessionMicrophoneResult(PluginCall call) {
+        if (sessionPermissionCall != call) return;
+        sessionPermissionCall = null;
+        if (getPermissionState("microphone") != PermissionState.GRANTED) call.reject("Microphone permission is needed for voice conversation.");
+        else beginBackgroundSession(call);
+    }
+
+    private void beginBackgroundSession(PluginCall call) {
+        try {
+            ContextCompat.startForegroundService(getContext(), new Intent(getContext(), VoiceSessionService.class));
+            backgroundSession = true;
+            call.resolve();
+        } catch (Exception error) {
+            call.reject("Could not start background voice conversation: " + error.getMessage());
+        }
+    }
+
+    @PluginMethod
+    public void stopBackgroundSession(PluginCall call) {
+        backgroundSession = false;
+        getContext().stopService(new Intent(getContext(), VoiceSessionService.class));
+        call.resolve();
+    }
+
+    @PluginMethod
     public void canInterruptByVoice(PluginCall call) {
         JSObject result = new JSObject();
-        result.put("available", hasHeadset());
+        boolean headphones = hasHeadset();
+        result.put("available", headphones && SpeechRecognizer.isRecognitionAvailable(getContext()));
+        result.put("headphones", headphones);
         call.resolve(result);
     }
 
@@ -88,11 +132,11 @@ public class VoiceConversationPlugin extends Plugin {
 
     private void startListening(PluginCall call) {
         getActivity().runOnUiThread(() -> {
-            if (activityPaused) { deferredListen = call; return; }
+            if (activityPaused && !backgroundSession) { deferredListen = call; return; }
             if (listeningCall != null) { call.reject("Voice input is already active."); return; }
             if (!SpeechRecognizer.isRecognitionAvailable(getContext())) { call.reject("No speech recognition service is available on this device."); return; }
             final boolean interruptSpeech = call.getBoolean("interruptSpeech", false);
-            if (interruptSpeech && !hasHeadset()) { call.reject("Connect wired headphones for automatic voice interruption."); return; }
+            if (interruptSpeech && !hasHeadset()) { call.reject("Connect headphones for voice interruption."); return; }
             if (!interruptSpeech) stopSpeech();
             listeningCall = call;
             final long generation = ++recognitionGeneration;
@@ -217,6 +261,22 @@ public class VoiceConversationPlugin extends Plugin {
         if (languageResult == TextToSpeech.LANG_MISSING_DATA || languageResult == TextToSpeech.LANG_NOT_SUPPORTED) {
             speech.setLanguage(Locale.getDefault());
         }
+        // Android engines do not consistently expose gender in voice names.
+        // Prefer an explicitly labelled male voice, then use the engine default.
+        Locale activeLanguage = speech.getVoice() != null ? speech.getVoice().getLocale() : voiceLanguage;
+        Voice maleVoice = null;
+        if (speech.getVoices() != null) {
+            for (Voice voice : speech.getVoices()) {
+                String name = voice.getName().toLowerCase(Locale.ROOT);
+                if (voice.getLocale() == null || !voice.getLocale().getLanguage().equals(activeLanguage.getLanguage())
+                    || !name.matches(".*(^|[^a-z])male([^a-z]|$).*") || name.contains("female")
+                    || (voice.getFeatures() != null && voice.getFeatures().contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED))) continue;
+                if (maleVoice == null || voice.getQuality() > maleVoice.getQuality()) maleVoice = voice;
+            }
+        }
+        if (maleVoice != null) speech.setVoice(maleVoice);
+        // This is a preference, not a reliable indicator of a voice's gender.
+        speech.setPitch(maleVoice == null ? 0.85f : 1.0f);
         if (speech.speak(pendingSpeech, TextToSpeech.QUEUE_FLUSH, null, utteranceId) == TextToSpeech.ERROR) {
             failSpeech("The device could not speak this message.");
             return;
@@ -277,14 +337,18 @@ public class VoiceConversationPlugin extends Plugin {
     protected void handleOnPause() {
         activityPaused = true;
         getActivity().runOnUiThread(() -> {
-            if (recognizer != null) { recognizer.cancel(); finishListening(null, "Voice input stopped when the app was paused."); }
-            stopSpeech();
+            if (!backgroundSession) {
+                if (recognizer != null) { recognizer.cancel(); finishListening(null, "Voice input stopped when the app was paused."); }
+                stopSpeech();
+            }
         });
         super.handleOnPause();
     }
 
     @Override
     protected void handleOnDestroy() {
+        backgroundSession = false;
+        getContext().stopService(new Intent(getContext(), VoiceSessionService.class));
         getActivity().runOnUiThread(() -> {
             if (permissionCall != null) { permissionCall.reject("Voice input stopped."); permissionCall = null; }
             if (deferredListen != null) { deferredListen.reject("Voice input stopped."); deferredListen = null; }

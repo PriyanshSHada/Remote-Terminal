@@ -150,8 +150,8 @@ credential for that existing session.
 
 ## Android remote-control features
 
-The Android session's **Tools** tab groups the desktop controls alongside the
-AI Agent:
+The Android session's **Tools** tab groups the desktop controls alongside
+**Jack**, the AI agent:
 
 - **Clipboard** sends text to the desktop, requests desktop clipboard text, and
   reads or writes the phone clipboard.
@@ -171,9 +171,26 @@ depends on the paired desktop agent supporting the corresponding operation.
 The session's **Screen** tab requests a live desktop preview and lets you tap,
 drag, scroll, send text, and use common keyboard shortcuts. The person at the
 desktop selects a display and accepts the request; the always-visible sharing
-window can be closed to stop access. Leaving the Screen tab or disconnecting
-also stops sharing. Frames are sent as low-rate JPEG previews, so this is not
-yet a full-speed video stream.
+window can be closed locally to stop access. Switching between Screen and Jack
+keeps the screen share and an active voice conversation open. Leaving those
+tabs or disconnecting stops sharing. Frames are sent as low-rate JPEG previews,
+so this is not yet a full-speed video stream.
+
+To let the AI use the shared screen, start sharing in **Screen**, approve it on
+the desktop, then switch to **Jack** and check **Allow AI to view and control
+the shared screen**. A vision-capable model and provider are required. The agent
+requests screenshots as needed and can send clicks, pointer movement, scrolling,
+text, keys, and supported Ctrl shortcuts while automatic desktop actions are on.
+Screenshots are sent to the configured AI provider and may contain sensitive
+information. Stop sharing on the desktop or in the Screen tab to revoke access.
+If automatic desktop actions are off, the agent can view the screen but cannot
+send screen input; commands continue to follow the existing approval setting.
+Screen input is sent without a desktop execution acknowledgement, so the agent
+must inspect a later frame to verify the result.
+Jack is instructed to leave the sharing indicator open. The updated desktop
+agent also blocks remote clicks within the indicator window; the person at the
+desktop can still close it to stop sharing. Window-position reporting varies
+by desktop environment, especially on Wayland.
 
 The desktop agent, Android app, and relay all need the screen-control update.
 Desktop input supports Windows and Linux X11. On Linux Wayland, screen sharing
@@ -195,7 +212,7 @@ APK also requires a configured Android SDK and Java environment; use
 
 ## Android AI coding agent
 
-The Android app's **AI Agent** tab supports both OpenAI-compatible Chat
+The Android app's **Jack** tab supports both OpenAI-compatible Chat
 Completions APIs and Anthropic Messages APIs. Choose the protocol in app
 **Settings → AI API**:
 
@@ -211,26 +228,43 @@ Enter the exact model ID supported by the selected provider. The app adds the
 appropriate `/chat/completions` or `/v1/messages` endpoint automatically.
 Provider API access or usage may be billed separately.
 
-Select a project folder in **AI Agent** and describe the task. The data-sharing
+Select a project folder in **Jack** and describe the task. The data-sharing
 choice is remembered on the device. With **Automatic desktop actions on**, the
 agent runs requested commands and applies workspace edits without separate
 approval. Turn it off to review each action. Commands must return to the shell;
 interactive or long-running commands may time out and require attention in the
-Terminal tab. The agent can search project files and run validation. Recent user/agent chat context is
+Terminal tab. Background commands ending in `&` are supported. If a command
+is blocked or its completion cannot be confirmed, the current task stops;
+voice conversation can continue and an uncertain command is not automatically
+repeated. The agent can search project files and run validation. Recent user/agent chat context is
 kept in memory per desktop while the app is open; use **Clear** in the activity
 panel to remove it. This context is not saved across app restarts.
 
-In **AI Agent**, allow sharing with your provider and tap **Start voice
+In **Jack**, allow sharing with your provider and tap **Start voice
 conversation** to speak hands-free. Recognized speech is sent automatically;
-the agent speaks its reply and then listens again, including after pauses. With
-wired headphones connected, speak while it is replying to interrupt. Without
-headphones, use **Interrupt and speak**. Stop the conversation at any time.
+Jack normally gives a short reply and provides more detail when asked. It
+speaks the reply and then listens again, including after pauses. With wired or
+Bluetooth headphones connected, speak while Jack is replying to interrupt.
+On the phone speaker, use **Interrupt and speak**; listening during playback
+is disabled to reduce the chance that Jack hears its own voice. Interruption
+while a model request or desktop action is processing is not supported.
+Stop the conversation at any time.
 Choose Hindi, English (India), or the device language for speech recognition.
 Desktop actions follow the automatic-actions setting. Alternatively, use
 **Dictate** to review a transcription before sending, turn **Replies on** to
 hear replies, or tap **Listen** on an individual reply.
 Speech recognition uses the Android device's configured speech service, which
-may send audio over the internet. Spoken replies use its text-to-speech engine.
+may send audio over the internet. Spoken replies use its text-to-speech engine;
+the app prefers a male-labelled voice when the engine supplies one, otherwise
+it uses the device's available voice. Markdown formatting is removed from
+spoken replies.
+
+An active voice conversation starts an Android foreground service with a
+notification and a partial wake lock, allowing the conversation and an active
+screen share to continue when the display times out. Start the conversation
+while the app is visible and grant microphone permission. Device battery
+policies, speech services, network interruptions, or Android stopping the app
+can still interrupt a session; background behavior varies by device.
 
 The API key is encrypted with Android Keystore. Model requests go directly
 from Android to the configured HTTPS endpoint; the relay does not receive the

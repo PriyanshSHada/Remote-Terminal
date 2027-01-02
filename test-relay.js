@@ -374,7 +374,7 @@ test('screen controller sends frames and validated input through the relay', { t
     return child;
   } };
   const thumbnail = { isEmpty: () => false, toJPEG: () => Buffer.from([255, 216, 255]) };
-  class Window extends EventEmitter { async loadURL() {} isDestroyed() { return false; } destroy() { this.emit('closed'); } }
+  class Window extends EventEmitter { async loadURL() {} isDestroyed() { return false; } getBounds() { return { x: 10, y: 20, width: 20, height: 20 }; } destroy() { this.emit('closed'); } }
   const electron = {
     BrowserWindow: Window,
     desktopCapturer: { getSources: async () => [{ name: 'Display', id: 'screen:1', display_id: '1', thumbnail }] },

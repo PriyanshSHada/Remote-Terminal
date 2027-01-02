@@ -338,7 +338,21 @@ public class AiProviderPlugin extends Plugin {
                 }
                 appendAnthropicMessage(anthropicMessages, "assistant", blocks);
             } else if (role.equals("user")) {
-                appendAnthropicMessage(anthropicMessages, "user", text);
+                if (content instanceof JSONArray) {
+                    JSONArray blocks = new JSONArray();
+                    JSONArray sourceBlocks = (JSONArray) content;
+                    for (int blockIndex = 0; blockIndex < sourceBlocks.length(); blockIndex++) {
+                        JSONObject block = sourceBlocks.getJSONObject(blockIndex);
+                        if (block.optString("type").equals("text")) blocks.put(new JSONObject().put("type", "text").put("text", block.optString("text")));
+                        else if (block.optString("type").equals("image_url")) {
+                            String url = block.getJSONObject("image_url").getString("url");
+                            String prefix = "data:image/jpeg;base64,";
+                            if (!url.startsWith(prefix)) throw new IllegalArgumentException("Unsupported screen image format.");
+                            blocks.put(new JSONObject().put("type", "image").put("source", new JSONObject().put("type", "base64").put("media_type", "image/jpeg").put("data", url.substring(prefix.length()))));
+                        } else throw new IllegalArgumentException("Unsupported image content block.");
+                    }
+                    appendAnthropicMessage(anthropicMessages, "user", blocks);
+                } else appendAnthropicMessage(anthropicMessages, "user", text);
             } else {
                 throw new IllegalArgumentException("Unsupported chat message role for Anthropic Messages: " + role);
             }
